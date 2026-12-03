@@ -83,7 +83,7 @@ message = desk_dir / (name + ".md")
 message.write_text(mail.format_message(header, signed_mail.attach(envelope)), encoding="utf-8")
 config = json.loads((svc / "config" / "defaults.json").read_text())
 entry = {"sessionId": SESSION, "startedAt": 1, "status": "idle"}
-mail.deliver(MACHINE, DESK, message, config, {SESSION: entry}, {})
+mail.deliver(MACHINE, DESK, message, config, {SESSION: entry}, {}, {})          # no usage limit
 
 results = []
 

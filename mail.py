@@ -92,7 +92,13 @@ FAILED = "failed"                                                   # a message 
 DISPATCHER = "dispatcher"                                           # the sender name of the dispatcher's own notices
 DELIVER_SECONDS = 150                                               # one message's delivery, in its own process: the
                                                                     # command-line Claude alone may take 60 s, `open` 30 s
-SLIM_RECORD = ("sessionId", "cliSessionId", "title", "cwd", "lastActivityAt", "isArchived")   # what delivery reads
+SLIM_RECORD = ("sessionId", "cliSessionId", "priorCliSessionIds", "title", "cwd", "lastActivityAt", "isArchived")   # what delivery reads
+LIMITED = "waiting for the usage limit"                             # the account of this machine is at its usage limit
+LIMIT_FILE = "usage_limit.json"                                     # machine-local: the limit the dispatcher last saw
+TAIL_BYTES = 262144                                                 # how much of a transcript's end is read
+ACCOUNT_LIMITS = ("five_hour", "seven_day")                         # quotaLimits.rateLimitType of the account's own limits
+SYNTHETIC = "<synthetic>"                                           # the model of Claude Code's own assistant records
+ALIASES_FILE = "aliases.json"                                       # machine-local: a session gone from here -> the one opened for it
 REQUIRED_FIELDS = ["from", "subject", "sent", "id"]                 # what deliver needs; send checks the same
 V4_START = datetime.datetime(2026, 10, 26, 15, 48, tzinfo=datetime.timezone(datetime.timedelta(hours=-5)))
 HELD = "held"                                                       # set aside per desk: mail from before version 4, and expired mail
@@ -519,8 +525,34 @@ def find_desktop(desktop: dict, session: str):
     the ClaudeMail session on Pulvermaar went from CLI id 33cc33cc to 44dd44dd as local_55ee55ee. Mail from programs
     (LeaseResources) and from v3 names the CLI id. A record without cliSessionId has no CLI conversation now (see
     desktop_sessions), so no CLI id names it."""
-    return desktop.get(session) or next((r for r in desktop.values()
-                                         if "cliSessionId" in r and r["cliSessionId"] == session), None)
+    if not session:
+        return None
+    return (desktop.get(session) or next((r for r in desktop.values() if "cliSessionId" in r and r["cliSessionId"] == session), None)
+            or next((r for r in desktop.values() if session in cli_ids(r)), None))
+
+
+def cli_ids(record: dict) -> list:
+    """Every CLI id a desktop session has had: its current one (none while the app has cleared it) and the earlier ones
+    the app keeps in priorCliSessionIds when it gives the session a new one (127 of 576 sessions on Altiplano on
+    2026-12-03). Mail to an old one used to open a parallel session: on Mistral on 2026-11-23 a lease notice for the
+    Disk Sorting session's CLI id 77aa77aa, which had become 88bb88bb an hour before, started a second worker
+    on the same disks for days."""
+    return (([record["cliSessionId"]] if "cliSessionId" in record else [])
+            + (record["priorCliSessionIds"] if "priorCliSessionIds" in record else []))
+
+
+def alias_of(session: str) -> dict:
+    """{session, at}: the session opened on this machine, and when, for earlier mail to `session` when that session was
+    not here (deliver); {} when there is none. On Mistral on 2026-11-18 and -19 every lease notice for the vanished
+    session 99cc99cc opened another new session, eleven in all, each redoing the same investigation."""
+    path = LOCAL_DIR / ALIASES_FILE
+    aliases = read_json(path) if session and path.is_file() else {}
+    return aliases[session] if session in aliases else {}
+
+
+def record_alias(gone: str, opened: str) -> None:
+    path = LOCAL_DIR / ALIASES_FILE
+    write_json(path, dict(read_json(path) if path.is_file() else {}, **{gone: {"session": opened, "at": now_iso()}}))
 
 
 def claude_cli():
@@ -652,7 +684,7 @@ def session_listing(config: dict) -> tuple:
         summary = record.get("postTurnSummary") or {}
         wrap = record.get("turnWrapUp") or {}
         sessions.append({"session": host, "desk": desk, "folder": record["cwd"], "title": record.get("title") or "",
-                         "state": running[host]["status"] if host in running else "closed",
+                         "state": running[host]["status"] if host in running else "closed", "cli": cli_ids(record),
                          "last_active": active.isoformat(timespec="seconds"),
                          "doing": " ".join(str(wrap.get("description") or summary.get("status_detail") or "").split())[:200]})
     sessions.reverse()
@@ -825,7 +857,10 @@ def dispatcher_warning(machine: str, config: dict) -> str:
     here = this_machine(config)
     if machine == here:
         crash = LOCAL_DIR / CRASH_FILE
-        return crash_line(read_json(crash)) if crash.is_file() and age(read_json(crash)["last"]) < 180 else ""
+        if crash.is_file() and age(read_json(crash)["last"]) < 180:
+            return crash_line(read_json(crash))
+        limit = read_written(LOCAL_DIR / LIMIT_FILE)                 # the dispatcher may remove it meanwhile
+        return limit_line(machine, limit) if limit is not None and "lifted_at" not in limit else ""
     report = read_report(machine, config)
     if "updated" not in report:
         return machine + "'s dispatcher has never reported; mail waits until it runs"
@@ -847,7 +882,18 @@ def dispatcher_warning(machine: str, config: dict) -> str:
         if not theirs.startswith("slot-") and report_age(theirs) - age(report["updated"]) > limit:
             return (machine + " has not seen this machine's reports since " + (theirs or "ever")
                     + ": the sync between the two is one-way, and replies may not arrive")
+    if "usage_limit" in report and report["usage_limit"]:      # a report from code before 2026-12-03 has none
+        return limit_line(machine, report["usage_limit"])
     return ""
+
+
+def limit_line(machine: str, limit: dict) -> str:
+    """The warning for a machine whose account is at its usage limit, '' once the reset has passed."""
+    if datetime.datetime.fromisoformat(limit["resets_at"]) <= datetime.datetime.now().astimezone():
+        return ""
+    return (machine + "'s Claude account is at its usage limit until " + short_time(limit["resets_at"]) + " (\""
+            + limit["text"] + "\"): mail waits until then and expires an hour after it arrives, unless sent with a"
+            " longer --expires-minutes")
 
 
 def find_desk_name(name: str, desks: dict):
@@ -1016,7 +1062,10 @@ def resolve_recipients(args, config: dict, sender: str, sender_session: str) -> 
             print_sessions(machine, view, desk)
             raise SystemExit(why)
         wanted = clean_id(args.for_session)
-        matches = [s for s in view["sessions"] if bare_id(s["session"]).startswith(bare_id(wanted)) and len(bare_id(wanted)) >= 8]
+        # A session is named by its desktop id or by any CLI id it has had ("cli"; a report from code before 2026-12-03
+        # has none): on 2026-11-23 a session that named another by its new CLI id was refused.
+        matches = [s for s in view["sessions"] if len(bare_id(wanted)) >= 8 and any(
+            bare_id(known).startswith(bare_id(wanted)) for known in [s["session"]] + (s["cli"] if "cli" in s else []))]
         if len(matches) == 1:
             recipients.append((machine, matches[0]["desk"], matches[0]["session"]))
         elif len(bare_id(wanted)) == 36 and not matches:     # archived, idle for long, or a CLI id: the dispatcher sees to it
@@ -1304,9 +1353,10 @@ def stamped_status(machine: str, desk: str, message: Path, header: dict, config:
     return status
 
 
-def deliver(machine: str, desk: str, message: Path, config: dict, running: dict, desktop: dict) -> None:
+def deliver(machine: str, desk: str, message: Path, config: dict, running: dict, desktop: dict, limit: dict) -> None:
     """Move one message on: delivered to its running session, or that session opened, or a new one; after open_minutes
-    without success it waits for the user, and is tried again every retry_minutes."""
+    without success it waits for the user, and is tried again every retry_minutes. While this machine's account is at
+    its usage limit (`limit`, from current_limit) it waits instead (wait_for_limit)."""
     try:
         header, _ = read_message(message)
     except UnicodeDecodeError:
@@ -1340,8 +1390,18 @@ def deliver(machine: str, desk: str, message: Path, config: dict, running: dict,
         write_status(target, dict(status, state="expired", expired_at=now_iso()))
         move(message, target)
         return log(machine, "held " + message.name + " on " + desk + ": it expired undelivered at " + status["expires"])
+    if limit:
+        return wait_for_limit(machine, desk, message, header, status, limit)
     target = status.get("session") or header.get("for_session", "")
-    entry = running.get(target) or running.get(status.get("host", ""))
+    alias = alias_of(target) if target not in running and find_desktop(desktop, target) is None else {}
+    if alias and not header["from"].endswith(":" + DISPATCHER):  # a notice about mail the alias never sent is set aside below
+        target = alias["session"]                            # gone from here: the session opened for its earlier mail
+        if (target not in running and find_desktop(desktop, target) is None
+                and age(alias["at"]) < 60 * float(config["open_minutes"])):
+            return                                           # that session is still being opened: no second one
+    record = find_desktop(desktop, target)                   # on a retry, also the session opened for it before
+    entry = (running.get(target) or running.get(status.get("host", ""))
+             or (running.get(record["sessionId"]) if record is not None else None))
     # A process entry whose inbox refused a post is not tried again until retry_minutes have passed; a newer process of
     # the same session (the one opened below) is tried at once.
     failed = status.get("post_failed")
@@ -1374,7 +1434,6 @@ def deliver(machine: str, desk: str, message: Path, config: dict, running: dict,
         return to_user(machine, desk, message, header, status, not_started(status, running, desktop, config))
     if status["state"] == WAITING_FOR_USER and age(status["tried"]) < 60 * float(config["retry_minutes"]):
         return
-    record = find_desktop(desktop, target)                   # on a retry, also the session opened for it before
     if record is None and header["from"].endswith(":" + DISPATCHER):
         # A notice for a session this machine does not have (a terminal or headless one) would only open a new session
         # that knows nothing of the mail it is about; it is set aside instead.
@@ -1405,6 +1464,8 @@ def deliver(machine: str, desk: str, message: Path, config: dict, running: dict,
     status = dict(status, state="opening", session=session, opened=now_iso(), meant_for=header.get("for_session", ""),
                   meant_account=other_account(header.get("for_session", "")))
     write_status(message, status)
+    if header.get("for_session"):                            # later mail for the session that is not here comes here too
+        record_alias(header["for_session"], session)
     # The sender's proposed name is the title; mail without one (a program's, or one for a session that is not here)
     # is titled by its subject.
     why = open_new_session(folder, session, " ".join((header.get("session_name") or header["subject"]).split()))
@@ -1412,6 +1473,132 @@ def deliver(machine: str, desk: str, message: Path, config: dict, running: dict,
         return to_user(machine, desk, message, header, dict(status, session=""), why)
     log(machine, "opened a new session " + session[:8] + " on " + desk + " for " + message.name
         + (" (the session it names is under the account " + status["meant_account"] + ")" if status["meant_account"] else ""))
+
+
+def wait_for_limit(machine: str, desk: str, message: Path, header: dict, status: dict, limit: dict) -> None:
+    """While this machine's Claude account is at its usage limit, mail waits: a session opened for it, or one that takes
+    it, could only answer with the limit's refusal. On Moosfels from 2026-11-30 03:20 to 12-01 19:30 the routine gate
+    opened a new session for the same job every hour (137 sessions that only printed the limit); they never archived,
+    held processes at the app's cap, and 41 messages expired behind them. Mail is delivered after the reset unless it
+    expires first; its sender is told once."""
+    first = status["state"] != LIMITED
+    write_status(message, dict(status, state=LIMITED, reason=limit["text"], limit_resets=limit["resets_at"]))
+    if first:
+        log(machine, message.name + " on " + desk + " waits for the usage limit to reset at " + limit["resets_at"])
+        notice_to_sender(machine, desk, message, header, "waits: the Claude account on " + machine + " is at its usage"
+                         " limit (\"" + limit["text"] + "\")",
+                         "It is delivered once the limit resets, " + limit["resets_at"] + ", unless it expires first, at "
+                         + status["expires"] + "; if it expires, send it again after the reset.")
+
+
+def transcript_of(session: str):
+    """The transcript of a CLI session on this machine, or None before it has one: ~/.claude/projects/<folder>/<id>.jsonl,
+    found by its id, so the folder's encoding of the working folder does not matter."""
+    found = list((Path.home() / ".claude" / "projects").glob("*/" + session + ".jsonl"))
+    assert len(found) <= 1, "one session id, several transcripts: " + ", ".join(str(f) for f in found)
+    return found[0] if found else None
+
+
+def newest_turn(path: Path) -> dict:
+    """The newest assistant record in a transcript's tail that tells about the account's usage limit, as {at, limit}:
+    `limit` is {resets_at, kind, text} when that record is Claude Code's refusal at an account-wide limit ("error":
+    "rate_limit" with quotaLimits: resetsAt in epoch seconds, rateLimitType in ACCOUNT_LIMITS; all 34 of
+    LifeCoordinator's sessions of 2026-11-30 had one), and {} when it is a model's own answer. Passed over, as saying
+    nothing about the account: other API errors, a model's own limit (a rate_limit without quotaLimits, "You've reached
+    your Fable limit", 2 of 19 on Altiplano on 2026-12-03), and Claude Code's own records (model <synthetic>, such as
+    "No response requested." on a resume). {} when the tail holds none. The seek cuts the tail's first line, and the
+    last one may still be being written; every other line is a whole JSON record."""
+    with open(path, "rb") as fh:
+        size = fh.seek(0, 2)
+        fh.seek(max(0, size - TAIL_BYTES))
+        lines = [line for line in fh.read().decode("utf-8", "replace").split("\n") if line.strip()]
+    if size > TAIL_BYTES:
+        lines = lines[1:]
+    records = []
+    for number, line in enumerate(lines):
+        try:
+            records.append(json.loads(line))
+        except ValueError:
+            assert number == len(lines) - 1, "a transcript line that is not JSON in " + str(path)
+    for record in reversed(records):
+        if record["type"] != "assistant":
+            continue
+        if "error" not in record:
+            if record["message"]["model"] == SYNTHETIC:
+                continue
+            return {"at": record["timestamp"], "limit": {}}
+        if (record["error"] != "rate_limit" or "quotaLimits" not in record
+                or record["quotaLimits"]["rateLimitType"] not in ACCOUNT_LIMITS):
+            continue
+        quota = record["quotaLimits"]
+        resets = datetime.datetime.fromtimestamp(quota["resetsAt"]).astimezone().isoformat(timespec="seconds")
+        text = " ".join(block["text"] for block in record["message"]["content"] if block["type"] == "text")
+        return {"at": record["timestamp"], "limit": {"resets_at": resets, "kind": quota["rateLimitType"], "text": text}}
+    return {}
+
+
+def current_limit(machine: str, running: dict, scan: bool) -> dict:
+    """The usage limit this machine's Claude account is at, {resets_at, kind, text, at, session}, or {} when none. It is
+    kept in the machine-local LIMIT_FILE until its reset passes. A model's answer in a running session newer than the
+    refusal lifts it early (the account bought more, or the limit was another one's), which the file keeps as
+    `lifted_at`: a refusal counts as a new limit only when it is newer than both the stored one and that lift, or one
+    session's late refusal and another's later answer would switch the limit on and off at every scan. With `scan`, the
+    newest turns of the app's running sessions are read for it (the dispatcher does so every limit_scan_seconds;
+    terminal sessions may run under another account); a new limit tells the senders of mail delivered into its session
+    just before (tell_limited_senders)."""
+    path = LOCAL_DIR / LIMIT_FILE
+    stored = read_json(path) if path.is_file() else {}
+    now = datetime.datetime.now().astimezone()
+    if stored and datetime.datetime.fromisoformat(stored["resets_at"]) <= now:
+        log(machine, "the usage limit " + ("lifted at " + stored["lifted_at"] + " has passed its reset" if "lifted_at" in stored
+                                           else "reset at " + stored["resets_at"]))
+        path.unlink()
+        stored = {}
+    if scan:
+        turns = []
+        for entry in {e["pid"]: e for e in running.values() if "entrypoint" in e and e["entrypoint"] == "claude-desktop"}.values():
+            transcript = transcript_of(entry["sessionId"])
+            turn = newest_turn(transcript) if transcript is not None else {}
+            if turn:
+                turns.append(dict(turn, session=entry["sessionId"]))
+        limits = [dict(t["limit"], at=t["at"], session=t["session"]) for t in turns
+                  if t["limit"] and datetime.datetime.fromisoformat(t["limit"]["resets_at"]) > now]
+        answers = [t["at"] for t in turns if not t["limit"]]
+        newest = max(limits, key=lambda l: l["at"]) if limits else {}
+        watermark = max([stored["at"]] + ([stored["lifted_at"]] if "lifted_at" in stored else [])) if stored else ""
+        if newest and newest["at"] > watermark:
+            write_json(path, newest)
+            log(machine, "the account is at its usage limit until " + newest["resets_at"] + " (" + newest["text"] + ", session "
+                + newest["session"][:8] + ")")
+            tell_limited_senders(machine, newest)
+            stored = newest
+        elif stored and "lifted_at" not in stored and answers and max(answers) > stored["at"]:
+            stored = dict(stored, lifted_at=max(answers))
+            write_json(path, stored)
+            log(machine, "the usage limit lifted: a session answered at " + stored["lifted_at"])
+    return stored if stored and "lifted_at" not in stored else {}
+
+
+def tell_limited_senders(machine: str, limit: dict) -> None:
+    """Mail delivered into the session in the ten minutes before its turn ended at the usage limit reached it, but the
+    session could not act on it: its sender is told, once (in two weeks to 2026-12-03, 21 deliveries landed in sessions
+    at their limit, and no sender learned of it)."""
+    hit = datetime.datetime.fromisoformat(limit["at"])
+    for record in (p for f in desk_folders(machine) for p in (f / READ).glob("*" + STATUS_SUFFIX)
+                   if time.time() - p.stat().st_mtime < 900):
+        message = record.with_name(record.name[:-len(STATUS_SUFFIX)] + ".md")
+        status = read_json(record)
+        if (status["state"] != "delivered" or status["delivered_to"] != limit["session"] or "limit_told" in status
+                or not message.is_file()):
+            continue
+        delivered = datetime.datetime.fromisoformat(status["delivered_at"])
+        if not datetime.timedelta(0) <= hit - delivered <= datetime.timedelta(minutes=10):
+            continue
+        write_status(message, dict(status, limit_told=now_iso()))
+        header, _ = read_message(message)
+        notice_to_sender(machine, message.parent.parent.name, message, header, "reached its session, whose turn then"
+                         " ended at the account's usage limit (\"" + limit["text"] + "\"), so it was not acted on",
+                         "Send it again after the reset, " + limit["resets_at"] + ".")
 
 
 def to_user(machine: str, desk: str, message: Path, header: dict, status: dict, why: str) -> None:
@@ -1439,6 +1626,7 @@ def undelivered(machine: str) -> dict:
     found = {"count": len(messages), "unseen": len(messages) - len(waiting),
              "waiting_for_user": sum(st["state"] == WAITING_FOR_USER for st, _ in waiting),
              "failed": sum(st["state"] == FAILED for st, _ in waiting),
+             "waiting_for_limit": sum(st["state"] == LIMITED for st, _ in waiting),
              "held": sum(1 for f in desk_folders(machine) for p in waiting_in(f / HELD))}
     if waiting:
         status, path = max(waiting, key=lambda item: age(item[0]["arrived"]))
@@ -1618,13 +1806,16 @@ def failure_signature(code: int, stderr: str) -> str:
     return lines[-1].partition(":")[0].strip() + " at " + name + ":" + number + " in " + function.strip()
 
 
-def due(message: Path, status: dict, running: dict, version: str, config: dict) -> bool:
+def due(message: Path, status: dict, running: dict, version: str, config: dict, limit: dict) -> bool:
     """Whether a pass has anything to do for this message, decided in the dispatcher so that mail that only waits costs
-    no process: a failed one waits for new code, an opening or waiting one for its session to run or its timer."""
+    no process: a failed one waits for new code, an opening or waiting one for its session to run or its timer, one
+    waiting for the usage limit for the reset or its expiry."""
     if not status:
         return True
     if status["state"] == FAILED:
         return status["version"] != version
+    if status["state"] == LIMITED and limit:
+        return datetime.datetime.fromisoformat(status["expires"]) <= datetime.datetime.now().astimezone()
     target = status.get("session") or read_message(message)[0].get("for_session", "")
     if target in running or status.get("host", "") in running:
         return True
@@ -1635,7 +1826,8 @@ def due(message: Path, status: dict, running: dict, version: str, config: dict) 
     return True
 
 
-def deliver_isolated(machine: str, desk: str, message: Path, running: dict, desktop: dict, version: str, config: dict) -> None:
+def deliver_isolated(machine: str, desk: str, message: Path, running: dict, desktop: dict, version: str, config: dict,
+                     limit: dict) -> None:
     """One message is delivered by its own short-lived process, `mail.py deliver-one`, given the snapshot and the config
     it needs on stdin, so that a fault in delivering it fails that message and not the machine (design R4e, decided with
     the user on 2026-10-30: "Yes, do both"; on 2026-10-28 one record stopped all mail on Altiplano for 10 hours and on
@@ -1643,11 +1835,11 @@ def deliver_isolated(machine: str, desk: str, message: Path, running: dict, desk
     child that fails outside `deliver` (a mail.py half written by Resilio, a broken config) would fail every message
     alike: that ends the dispatcher instead, so the crash loop shows and no message is marked."""
     status = read_status(message)
-    if not due(message, status, running, version, config):
+    if not due(message, status, running, version, config, limit):
         return
     write_json(local_heartbeat(), {"pid": os.getpid(), "version": version, "updated": now_iso()})   # children may be slow
     job = {"machine": machine, "desk": desk, "message": str(message), "running": running, "desks": DESK_CACHE,
-           "config": config, "desktop": {k: {f: r[f] for f in SLIM_RECORD if f in r} for k, r in desktop.items()}}
+           "config": config, "limit": limit, "desktop": {k: {f: r[f] for f in SLIM_RECORD if f in r} for k, r in desktop.items()}}
     try:
         run = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "deliver-one"],
                              input=json.dumps(job, ensure_ascii=True), capture_output=True, encoding="utf-8",
@@ -1708,21 +1900,24 @@ def cmd_deliver_one(args, config: dict) -> None:
     """The child of deliver_isolated: one message, from the snapshot on stdin. Its failure ends only this process."""
     job = json.loads(sys.stdin.read())
     DESK_CACHE.update(job["desks"])
-    deliver(job["machine"], job["desk"], Path(job["message"]), job["config"], job["running"], job["desktop"])
+    deliver(job["machine"], job["desk"], Path(job["message"]), job["config"], job["running"], job["desktop"], job["limit"])
 
 
 def dispatch_loop(machine: str, version: str) -> None:
     """Deliver, then report. A report is written when what senders rely on changes (the sessions, their titles and
     whether they run, the desks, the undelivered mail, the dispatcher's own state), else every report_minutes: one a
     minute left some 40,000 deleted files per report folder for every Resilio peer to walk (2026-10-30)."""
-    last_key, last_report, last_beat = "", 0.0, 0.0
+    last_key, last_report, last_beat, last_scan = "", 0.0, 0.0, 0.0
     while True:
         config = load_config()
         write_json(local_heartbeat(), {"pid": os.getpid(), "version": version, "updated": now_iso()})
         running, desktop = running_sessions(), desktop_sessions()
+        scan = time.time() - last_scan >= float(config["limit_scan_seconds"])
+        limit = current_limit(machine, running, scan)
+        last_scan = time.time() if scan else last_scan
         for folder in desk_folders(machine):
             for message in waiting_in(folder):
-                deliver_isolated(machine, folder.name, message, running, desktop, version, config)
+                deliver_isolated(machine, folder.name, message, running, desktop, version, config, limit)
         new_code = code_version() != version
         if new_code and code_compiles():
             log(machine, "mail.py changed; dispatcher restarting onto the new code")
@@ -1735,9 +1930,10 @@ def dispatch_loop(machine: str, version: str) -> None:
             write_json(told, {"problem": settings, "at": now_iso()})
         sessions, desks = session_listing(config)
         listing = {"sessions": sessions, "desks": desks, "undelivered": undelivered(machine), "settings_problem": settings,
-                   "new_code_does_not_compile": new_code}
+                   "new_code_does_not_compile": new_code,
+                   "usage_limit": {k: limit[k] for k in ("resets_at", "kind", "text")} if limit else {}}
         key = json.dumps([sorted([s["session"], s["desk"], s["title"], s["state"] == "closed"] for s in sessions),
-                          sorted(desks.items()), listing["undelivered"], settings, new_code], sort_keys=True)
+                          sorted(desks.items()), listing["undelivered"], settings, new_code, listing["usage_limit"]], sort_keys=True)
         published = True
         if key != last_key or time.time() - last_report > 60 * float(config["report_minutes"]):
             published = write_report(machine, dict(listing, machine=machine, pid=os.getpid(), version=version,

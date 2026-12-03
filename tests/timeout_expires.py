@@ -58,7 +58,7 @@ notified = []
 mail.subprocess.run = timing_out
 mail.notify = lambda machine, title, body: notified.append(body)
 
-mail.deliver_isolated("Pektolith", "Home", message, {}, {}, "test-version", config)
+mail.deliver_isolated("Pektolith", "Home", message, {}, {}, "test-version", config, {})   # no usage limit
 
 status = mail.read_status(message)
 print("status after the timeout:", json.dumps(status, sort_keys=True))

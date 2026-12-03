@@ -34,7 +34,7 @@ OTHER.mkdir(parents=True)
 shutil.copy(LIVE / "mail.py", SVC / "mail.py")
 shutil.copy(LIVE / "signed_mail.py", SVC / "signed_mail.py")
 cfg = json.loads((LIVE / "config" / "defaults.json").read_text())
-cfg.update(poll_seconds=0.5, open_minutes=0.1, retry_minutes=0.2)
+cfg.update(poll_seconds=0.5, open_minutes=0.1, retry_minutes=0.2, limit_scan_seconds=0.5)
 (SVC / "config" / "defaults.json").write_text(json.dumps(cfg))
 FOO, BAR = ROOT / "Projects" / "260101 Foo", ROOT / "Services" / "Bar"
 FOO.mkdir(parents=True), BAR.mkdir(parents=True)
@@ -51,7 +51,8 @@ server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 server.bind(path)
 server.listen(5)
 entry = {"pid": os.getpid(), "sessionId": sid, "cwd": cwd, "startedAt": int(time.time() * 1000), "status": "idle",
-         "messagingSocketPath": path, "hostSessionId": "local_" + sid, "name": "Fake " + sid[:8]}
+         "messagingSocketPath": path, "hostSessionId": "local_" + sid, "name": "Fake " + sid[:8],
+         "entrypoint": "claude-desktop"}
 token = "peer-" + str(os.getpid())
 (home / ".claude" / "sessions" / (str(os.getpid()) + ".abc123.key")).write_text(json.dumps({"peerToken": token}))
 (home / ".claude" / "sessions" / (str(os.getpid()) + ".json")).write_text(json.dumps(entry))
@@ -689,6 +690,86 @@ try:
     dispatcher = dispatch_once()
     expect("TA8 crash.json gone and the report no longer says crashing", wait_for(lambda: not crash_file.exists() and "crash" not in latest(), 15),
            latest())
+    dispatcher.kill()
+    dispatcher.wait()
+
+    # ---- a session's earlier CLI ids, a session gone from here, and the account's usage limit (2026-12-03)
+    dispatcher = dispatch_once()
+    M, N, V = sid("m"), sid("n"), sid("v")
+    (STORE / ("local_" + M + ".json")).write_text(json.dumps({"sessionId": "local_" + M, "cliSessionId": M, "priorCliSessionIds": [N],
+        "cwd": str(FOO), "title": "Foo renewed", "isArchived": False, "lastActivityAt": int(time.time() * 1000)}))
+    start_session("m", FOO)
+    mi1 = sent_path(run(["send", "--to", "Pulvermaar:Foo", "--to-own-desk", "--for-session", N, "--subject", "TI1 old id",
+                         "--body-file", body("for the old CLI id")]).stdout)
+    calls_before = len(opened_sessions())
+    expect("TI1 program mail to a session's earlier CLI id reaches it, running", wait_for(delivered_to(mi1, M), 20)
+           and len(opened_sessions()) == calls_before, status_of(mi1.parent / "read" / mi1.name))
+    p = run(["send", "--to", "Pulvermaar:Foo", "--for-session", N[:8], "--subject", "TI2", "--body-file", body("x")], session=S0)
+    expect("TI2 send takes an earlier CLI id of a listed session and names the session", p.returncode == 0
+           and "for_session: local_" + M in sent_path(p.stdout).read_text(), p.stdout + p.stderr)
+    va = sent_path(run(["send", "--to", "Pulvermaar:Foo", "--to-own-desk", "--for-session", V, "--subject", "TI3 first",
+                        "--body-file", body("for a vanished session")]).stdout)
+    expect("TI3 mail for a session not here opens one new session", wait_for(lambda: len(opened_sessions()) == calls_before + 1, 20)
+           and wait_for(delivered_to(va, opened_sessions()[-1]), 20))
+    replacement = opened_sessions()[-1]
+    vb = sent_path(run(["send", "--to", "Pulvermaar:Foo", "--to-own-desk", "--for-session", V, "--subject", "TI3 second",
+                        "--body-file", body("again for it")]).stdout)
+    expect("TI3 later mail for it goes to that session, not another new one", wait_for(delivered_to(vb, replacement), 20)
+           and len(opened_sessions()) == calls_before + 1, opened_sessions())
+
+    def transcript(session, *records):
+        path = HOME / ".claude" / "projects" / "-sandbox-Foo" / (session + ".jsonl")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a") as fh:
+            for r in records:
+                fh.write(json.dumps(r) + "\n")
+    stamp = lambda: datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    answer = lambda: {"type": "assistant", "timestamp": stamp(), "message": {"role": "assistant", "model": "claude-x", "content": [{"type": "text", "text": "done"}]}}
+    resumed = lambda: {"type": "assistant", "timestamp": stamp(), "message": {"role": "assistant", "model": "<synthetic>",
+                                                                              "content": [{"type": "text", "text": "No response requested."}]}}
+    refusal = lambda resets: {"type": "assistant", "timestamp": stamp(), "error": "rate_limit", "isApiErrorMessage": True,
+                              "quotaLimits": {"status": "rejected", "resetsAt": int(resets), "rateLimitType": "seven_day"},
+                              "message": {"role": "assistant", "model": "<synthetic>",
+                                          "content": [{"type": "text", "text": "You've hit your weekly limit"}]}}
+    limit_file = HOME / ".claude/claudemail/usage_limit.json"
+    model_limit = {"type": "assistant", "timestamp": stamp(), "error": "rate_limit", "isApiErrorMessage": True,
+                   "message": {"role": "assistant", "model": "<synthetic>", "content": [{"type": "text", "text": "You've reached your Fable limit"}]}}
+    transcript(M, answer(), {"type": "user", "timestamp": stamp()}, {"type": "assistant", "timestamp": stamp(), "error": "overloaded"}, model_limit)
+    time.sleep(2)
+    expect("TL0 an answer, another API error and a model's own limit are no limit", not limit_file.exists() and dispatcher.poll() is None,
+           (BASE / "dispatch.err").read_text()[-800:])
+    ml0 = sent_path(run(["send", "--to", "Pulvermaar:Foo", "--for-session", M[:8], "--subject", "TL0 just before", "--body-file", body("x")], session=S0).stdout)
+    wait_for(delivered_to(ml0, M), 20)
+    transcript(M, refusal(time.time() + 3600))
+    expect("TL1 the dispatcher sees the limit in a running session's newest turn", wait_for(limit_file.exists, 10))
+    told = lambda words: [p for p in (SVC / "mail/Pulvermaar/desks/Bar").rglob("*.md") if words in p.read_text()]
+    expect("TL2 the sender of mail delivered just before is told it was not acted on", wait_for(lambda: told("so it was not acted on"), 10)
+           and "TL0 just before" in told("so it was not acted on")[0].read_text())
+    ml3 = sent_path(run(["send", "--to", "Pulvermaar:Foo", "--for-session", M[:8], "--subject", "TL3 during", "--body-file", body("x")], session=S0).stdout)
+    mprog = sent_path(run(["send", "--to", "Pulvermaar:Foo", "--to-own-desk", "--subject", "TL3 program", "--body-file", body("x")]).stdout)
+    calls_before = len(opened_sessions())
+    expect("TL3 during the limit mail waits, for a running session and for a new one", wait_for(lambda: status_of(ml3).get("state") == "waiting for the usage limit"
+           and status_of(mprog).get("state") == "waiting for the usage limit", 10) and ml3.is_file() and len(opened_sessions()) == calls_before,
+           [status_of(ml3), status_of(mprog)])
+    expect("TL3 its sender is told once, with the reset", wait_for(lambda: len(told("is at its usage limit")) == 1, 10), told("is at its usage limit"))
+    p = run(["sessions", "Pulvermaar"])
+    expect("TL4 sessions warns of the limit", "! Pulvermaar's Claude account is at its usage limit until" in p.stdout, p.stdout)
+    expect("TL4 the report carries it", wait_for(lambda: latest().get("usage_limit", {}).get("kind") == "seven_day", 10), latest().get("usage_limit"))
+    transcript(M, resumed())
+    time.sleep(2)
+    expect("TL5 Claude Code's own record on a resume does not lift it", limit_file.exists() and "lifted_at" not in json.loads(limit_file.read_text()))
+    transcript(A, answer())                                  # another session answers after the refusal, which stays M's newest turn
+    lifted = lambda: limit_file.exists() and "lifted_at" in json.loads(limit_file.read_text())
+    expect("TL5 a newer answer elsewhere lifts it, and the waiting mail goes out", wait_for(lifted, 10)
+           and wait_for(delivered_to(ml3, M), 20) and wait_for(lambda: len(opened_sessions()) == calls_before + 1, 20))
+    time.sleep(3)
+    log_now = "".join(p.read_text() for p in (HOME / ".claude/claudemail/logs").glob("*.log"))
+    expect("TL5 and it stays lifted: the older refusal is not taken up again", lifted() and log_now.count("is at its usage limit until") == 1,
+           log_now.count("is at its usage limit until"))
+    transcript(M, refusal(time.time() + 4))
+    ml6 = sent_path(run(["send", "--to", "Pulvermaar:Foo", "--for-session", M[:8], "--subject", "TL6 until reset", "--body-file", body("x")], session=S0).stdout)
+    expect("TL6 a limit ends at its reset", wait_for(limit_file.exists, 10) and wait_for(lambda: not limit_file.exists(), 15)
+           and wait_for(delivered_to(ml6, M), 20), status_of(ml6))
     dispatcher.kill()
     dispatcher.wait()
 
