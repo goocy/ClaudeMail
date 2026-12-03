@@ -94,8 +94,8 @@ def expect(label, passed, detail=""):
 
 
 delivered = posted[0].decode("utf-8") if posted else ""
-# The message block only: the delivery's general rules above it name "SIGNED BY THE USER, VERIFIED" for every message.
-block = delivered[delivered.find("--- message "):]
+# The message block only: the delivery's footer below it names "SIGNED BY THE USER, VERIFIED" for every message.
+block = delivered[delivered.find("--- message "):delivered.find("\n\n--- ClaudeMail ")]
 claimed = desk_dir / "read" / message.name
 expect("the message was posted to the session once", len(posted) == 1, str(len(posted)))
 expect("the message moved to read/", claimed.is_file() and not message.exists())

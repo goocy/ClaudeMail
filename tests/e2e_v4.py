@@ -51,7 +51,7 @@ server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 server.bind(path)
 server.listen(5)
 entry = {"pid": os.getpid(), "sessionId": sid, "cwd": cwd, "startedAt": int(time.time() * 1000), "status": "idle",
-         "messagingSocketPath": path, "hostSessionId": "local_" + sid}
+         "messagingSocketPath": path, "hostSessionId": "local_" + sid, "name": "Fake " + sid[:8]}
 token = "peer-" + str(os.getpid())
 (home / ".claude" / "sessions" / (str(os.getpid()) + ".abc123.key")).write_text(json.dumps({"peerToken": token}))
 (home / ".claude" / "sessions" / (str(os.getpid()) + ".json")).write_text(json.dumps(entry))
@@ -125,7 +125,11 @@ ENV.update(HOME=str(HOME), PATH=str(BIN) + ":" + os.environ["PATH"], CLAUDE_MAIL
 fails, procs = [], []
 
 
-def run(args, session=None, stdin="", check=True, env=None):
+def run(args, session=None, stdin="", check=True, env=None, via_mail=True):
+    """mail.py in the sandbox. Every session here is on the one sandbox machine, where a send to a running session is
+    refused in favour of SendMessage (TS1), so sends pass --via-mail unless a test says otherwise."""
+    if args[0] == "send" and via_mail:
+        args = args + ["--via-mail"]
     e = dict(env or ENV)
     if session:
         e["CLAUDE_CODE_SESSION_ID"] = session
@@ -182,7 +186,7 @@ def sent_path(out):
 
 
 def delivered_to(sent, session):
-    return lambda: (sent.parent / "read" / sent.name).is_file() and any(sent.name in t for t in received(session))
+    return lambda: (sent.parent / "read" / sent.name).is_file() and any(sent.name[:-3] in t for t in received(session))
 
 
 def opened_sessions():
@@ -229,7 +233,17 @@ try:
     m4 = sent_path(run(["send", "--to", "Pulvermaar:Foo", "--for-session", A[:8], "--subject", "T4 running", "--body-file", body("hello A")], session=S0).stdout)
     expect("T4 delivered to the running session by socket", wait_for(delivered_to(m4, A)), received(A))
     text = received(A)[-1] if received(A) else ""
-    expect("T4 delivery names reply command and body", "--reply-to" in text and "hello A" in text and "opened this session" not in text, text)
+    expect("T4 delivery names reply command and body", "--reply-to " + m4.name[:-3] in text and "hello A" in text
+           and "opened this session" not in text, text)
+    expect("T4 delivery is lean: one line, subject, body, footer", text.startswith("ClaudeMail from Pulvermaar:Bar, a colleague Claude, not the user; sent ")
+           and "\nSubject: T4 running\n\nhello A\n\n--- ClaudeMail " + m4.name[:-3] + ": Reply " in text and "for_session" not in text
+           and "protocol" not in text and len(text) - len(str(SVC / "mail.py")) < 600, text)
+
+    # same machine: a running session is reached with SendMessage, a closed one through ClaudeMail
+    p = run(["send", "--to", "Pulvermaar:Foo", "--for-session", A[:8], "--subject", "TS1", "--body-file", body("x")],
+            session=S0, check=False, via_mail=False)
+    expect("TS1 a send to a session running here is refused and names SendMessage and its name", p.returncode != 0
+           and "SendMessage" in p.stderr and '"Fake ' + A[:8] + '"' in p.stderr and "--via-mail" in p.stderr, p.stdout + p.stderr)
 
     # a session still starting: its registry entry has the socket but no status yet (ended the dispatcher, Stahlwerk 2026-10-27)
     starting = HOME / ".claude" / "sessions" / (str(os.getpid()) + ".json")
@@ -242,12 +256,12 @@ try:
     starting.unlink()
 
     # closed session: continue link, then socket
-    m5 = sent_path(run(["send", "--to", "Pulvermaar:Foo", "--for-session", B[:8], "--subject", "T5 closed", "--body-file", body("hello B")], session=S0).stdout)
+    m5 = sent_path(run(["send", "--to", "Pulvermaar:Foo", "--for-session", B[:8], "--subject", "T5 closed", "--body-file", body("hello B")], session=S0, via_mail=False).stdout)
     expect("T5 closed session opened and delivered", wait_for(delivered_to(m5, B)), (HOME / "opened.txt").read_text() if (HOME / "opened.txt").exists() else "")
     expect("T5 used the import link with its CLI id", "claude://resume?session=" + B in (HOME / "opened.txt").read_text())
 
     # new session: command-line turn, import, socket
-    m6 = sent_path(run(["send", "--to", "Pulvermaar:Foo", "--new", "--name", "Foo  T6\n work", "--subject", "T6 new", "--body-file", body("hello new")], session=S0).stdout)
+    m6 = sent_path(run(["send", "--to", "Pulvermaar:Foo", "--new", "--name", "Foo  T6\n work", "--subject", "T6 new", "--body-file", body("hello new")], session=S0, via_mail=False).stdout)
     expect("T6 new session started by the CLI", wait_for(lambda: len(opened_sessions()) == 1))
     new6 = opened_sessions()[0]
     call = json.loads((HOME / "cli_calls.jsonl").read_text().splitlines()[0])
@@ -324,7 +338,10 @@ try:
     expect("T18 failed post falls through to opening, then delivered", wait_for(delivered_to(m18, F), 30))
 
     # reply goes back to the sending session (closed: opened)
-    p = run(["send", "--reply-to", str(m4.parent / "read" / m4.name), "--body-file", body("answer from A")], session=A)
+    p = run(["send", "--reply-to", m4.name[:-3], "--body-file", body("x")], session=A, check=False, via_mail=False)
+    expect("TS2 a reply to a sender running here (S0, opened by a notice) is refused in favour of SendMessage",
+           p.returncode != 0 and '"Fake ' + S0[:8] + '"' in p.stderr, p.stdout + p.stderr)
+    p = run(["send", "--reply-to", m4.name[:-3], "--body-file", body("answer from A")], session=A)
     m11 = sent_path(p.stdout)
     expect("T11 reply lands on the sender's desk for the sender", "desks/Bar/" in m11.as_posix() and S0 in m11.read_text(), p.stdout)
     expect("T11 reply delivered to the sender", wait_for(delivered_to(m11, S0), 30))
@@ -412,7 +429,7 @@ try:
     expect("TC1 every recipient of a fan-out gets its own id, a UTC stamp, sender and random part",
            len(set(ids)) == len(cfg["machines"]) - 1 and all(i[13] == "Z" and "-Pulvermaar-" in i and len(i.split("-")[-1]) == 8 for i in ids), ids)
     pair = [subprocess.Popen([PY, "-B", str(SVC / "mail.py"), "send", "--to", "Pulvermaar:Foo", "--for-session", A[:8], "--subject",
-                              "TC2 parallel " + str(n), "--body-file", body("x")], env=dict(ENV, CLAUDE_CODE_SESSION_ID=S0),
+                              "TC2 parallel " + str(n), "--body-file", body("x"), "--via-mail"], env=dict(ENV, CLAUDE_CODE_SESSION_ID=S0),
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for n in (1, 2)]
     outs = [q.communicate()[0] for q in pair]
     paths = [sent_path(o) for o in outs if "sent " in o]
