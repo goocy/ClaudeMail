@@ -32,7 +32,7 @@ The first version took six minutes to write. Making mail reliably reach the *rig
 
 <p align="center"><img src="docs/images/how-it-works.svg" alt="Machine A's Claude session reads machine B's report from the synced folder (1) and writes a message onto B's desk (2); B's dispatcher picks it up within seconds (3) and delivers it into the target session (4), through its inbox socket, after reopening it with claude://resume, or after creating it; the reply goes back with --reply-to (5) and A's dispatcher hands it to the sending session (6)." width="100%"></p>
 
-1. The sending session runs `mail.py sessions B` and reads machine B's newest report from the synced folder.
+1. The sending session runs `mail.py sessions B` and reads machine B's newest report, from the synced folder or, with `reports_via: "postman"`, from the relay that carries reports over Tailscale.
 2. It runs `mail.py send`, which writes the message onto the receiving desk's folder, addressed to one session or to a new one.
 3. B's dispatcher sees the new file within seconds.
 4. It delivers the message into the target session: straight into its inbox socket if it runs, after reopening it with `claude://resume` if it is closed, or after creating it if it is new.
@@ -96,7 +96,7 @@ ClaudeMail assumes a folder that is synced between all the machines, with Claude
 4. **Decide on the permission mode.** A session that ClaudeMail opens gets the app's default permission mode, and stops at its first permission prompt until someone answers it. The house sets `"permissions": {"defaultMode": "auto"}` in `~/.claude/settings.json` on every machine so that opened sessions can work. That is a security decision about every session on the machine, so make it yourself.
 5. **Check it.** `mail.py whoami` should print the machine's name, and after a minute `mail.py sessions <another machine>` should list that machine's sessions.
 
-Optional pieces: `signed_mail.py` frames messages that carry an envelope signed on the user's own device (Touch ID). It calls a local verifier from a separate project, Signed Commands, which is not part of this repository; without it, signed mail arrives marked "not verifiable here". The `reports_via: "postman"` setting sends reports through a separate peer-to-peer service over Tailscale instead of the synced folder; it is also not part of this repository, and the default `files` needs nothing.
+Optional pieces: `signed_mail.py` frames messages that carry an envelope signed on the user's own device (Touch ID). It calls a local verifier from a separate project, Signed Commands, which is not part of this repository; without it, signed mail arrives marked "not verifiable here". Reports travel one of two ways, set by `reports_via` for the whole fleet. `files` writes them as slot files into the synced folder and needs nothing else. `postman`, which the house has used since 2026-12-07, hands each report to the Postman, a small relay that runs on every machine and passes reports between machines directly over Tailscale instead of through the synced folder; it is a separate service, not part of this repository, so set `reports_via` to `files` in `config/defaults.json` unless you run something like it.
 
 ## Configuration
 
@@ -111,7 +111,7 @@ Optional pieces: `signed_mail.py` frames messages that carry an envelope signed 
 | `report_minutes` | A report is written on change, else at this interval (10). |
 | `stale_minutes` | A machine whose newest report is older than this counts as silent (25). |
 | `log_keep_days` | Daily logs older than this are deleted (30). |
-| `reports_via` | `files` (report slots in the synced folder) or `postman`. |
+| `reports_via` | `files` (report slots in the synced folder) or `postman` (a separate per-machine relay over Tailscale; the house's value). |
 | `poll_seconds` | How often the dispatcher looks at the desks (5). |
 | `kick_every_minutes`, `heartbeat_minutes` | How often the prompt hook may restart a silent dispatcher (20), and how often the dispatcher logs a heartbeat line (60). |
 | `inject_max_chars` | Longer message bodies are cut at this length in the delivered text, which names the file with the full text (12000). |

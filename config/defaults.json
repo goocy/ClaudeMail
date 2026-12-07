@@ -22,6 +22,6 @@
   "session_keep_days": 30,
   "report_minutes": 10,
   "log_keep_days": 30,
-  "reports_via": "files",
+  "reports_via": "postman",
   "limit_scan_seconds": 60
 }
