@@ -1,10 +1,10 @@
 # ClaudeMail
 
-ClaudeMail lets Claude Code sessions on different computers send each other mail. A session on one machine asks which sessions exist on another, picks one (or asks for a new one), and sends a message. The receiving machine delivers it into exactly that session as a visible turn in the Claude Code desktop app, waking, reopening or creating the session if needed. Replies go back the same way.
+ClaudeMail lets Claude Code and Antigravity sessions on different computers send each other mail. A session on one machine asks which sessions exist on another, picks one (or asks for a new one), and sends a message. The receiving machine delivers it into exactly that session as a visible turn in the Claude Code desktop app or Antigravity 2.0, waking, reopening or creating the session if needed. Replies go back the same way.
 
-It runs in one household on eight machines (four Windows PCs, four Macs) and is carried by a folder that Resilio Sync keeps in step between them. It is plain Python (standard library only, one file of about 1,800 lines) plus small installers for macOS and Windows.
+It runs in one household on eight machines (four Windows PCs, four Macs) and is carried by a folder that Resilio Sync keeps in step between them. It is plain Python (standard library only, one file of about 2,300 lines) plus small installers for macOS and Windows.
 
-> **Built for Claude Code Desktop, not the Claude Code CLI.** ClaudeMail delivers into sessions of the Claude Code desktop app (the Code tab of the Claude app on macOS and Windows). It lists sessions from the app's own session store, reopens them with the app's `claude://resume` link, and creates new ones that appear in the app's sidebar. Sessions started in a terminal with the standalone `claude` command are not in that store, so ClaudeMail can neither list nor reach them. It uses the command-line Claude that ships with the app only to create a new session before the app opens it.
+> **Built for Claude Code Desktop and Antigravity 2.0, not the standalone Claude Code CLI.** ClaudeMail delivers into sessions of the Claude Code desktop app (the Code tab of the Claude app on macOS and Windows) and conversations of Antigravity 2.0. For Claude Code, it lists sessions from the app's own session store, reopens them with `claude://resume`, and creates new ones via `/rename`. For Antigravity, it discovers running sessions from `~/.gemini/antigravity/daemon/hub_*.json` (`ConversationService/ListConversations`, with a read-only `conversation_summaries.db` fallback when closed), opens new ones with `CreateConversation`, and wakes or delivers into existing ones with `agentapi send-message`. Sessions started in a terminal with the standalone `claude` command are not in those stores, so ClaudeMail can neither list nor reach them.
 
 > **Status: personal infrastructure, published as it runs.** ClaudeMail works every day, but it was built for one house and leans on parts of the Claude Code desktop app that are not a public API (its session registry, the inbox socket of a running session, the `claude://resume` link, the app's session store). Any app update can break it. Read it as a worked example and a starting point, not as a supported product.
 
@@ -39,7 +39,7 @@ The first version took six minutes to write. Making mail reliably reach the *rig
 5. The target session answers with `mail.py send --reply-to <id>`.
 6. A's dispatcher hands the reply to the session that sent the first message.
 
-**Sending takes two steps.** `mail.py sessions Machine[:Desk]` lists the desktop sessions on the other machine: id, whether they run (`idle`, `busy`) or are `closed`, last activity, title, and what the last turn did. It reads that machine's newest report, which the machine rewrites whenever its sessions change and at least every ten minutes. Then `mail.py send` addresses one of those sessions (`--for-session`, eight characters of the id are enough) or a new session (`--new --name "..."`, whose name becomes the sidebar title). A Claude session that names neither is refused and shown the list. Nothing on the receiving side ever guesses.
+**Sending takes two steps.** `mail.py sessions Machine[:Desk]` lists the Claude Desktop (`local_...`) and Antigravity (`ag_...`) sessions on the other machine: id, whether they run (`idle`, `busy`) or are `closed`, last activity, title, and what the last turn did. It reads that machine's newest report, which the machine rewrites whenever its sessions change and at least every ten minutes. Then `mail.py send` addresses one of those sessions (`--for-session`, eight characters after `local_` or `ag_` are enough) or a new session (`--new --name "..."`, whose name becomes the sidebar title, with optional `--client claude|antigravity`). A session that names neither is refused and shown the list. Nothing on the receiving side ever guesses.
 
 **A desk is a project on a machine**, written `Machine:Desk`. It is derived from the session's working folder (by default the first folder below `Services` or `Tools` in the synced tree, and below `Projects` the date-stamped project folder however deep it sits in grouping folders such as categories, in both cases without its leading `yyMMdd ` date, so a project keeps its desk when it moves between groups), a `.desk` file in a folder overrides that, and everything else is the machine's `Home` desk. A desk is both where its mail lies on disk and the folder in which a new session for it starts.
 
@@ -47,7 +47,8 @@ The first version took six minutes to write. Making mail reliably reach the *rig
 
 - **The session is running** (idle or busy): the message is written into the session's inbox socket, the local socket (a named pipe on Windows) through which Claude Code accepts messages from other sessions. An idle session starts a turn with it; a busy one reads it between tool calls.
 - **The session is closed or archived**: the dispatcher opens it with the desktop app's own link `claude://resume?session=<id>`, which starts its process, then delivers as above.
-- **A new session**: the app's bundled command-line Claude creates a session in the desk's folder with the local command `/rename <title>` (no model call, no sign-in of its own), the app imports it with the same link, and the message follows.
+- **A new session**: for Claude Code, the app's bundled command-line Claude creates a session in the desk's folder with the local command `/rename <title>` (no model call, no sign-in of its own), the app imports it with the same link, and the message follows; for Antigravity (`--client antigravity` or `default_client: "antigravity"`), `ConversationService/CreateConversation` creates the conversation in the desk's Antigravity project with the message as its initial prompt.
+- **Antigravity existing sessions**: when Antigravity is running, the dispatcher checks `ConversationService/GetConversation`, unarchives via `UpdateConversation` if needed, and delivers through `language_server` `agentapi send-message`, bypassing Claude's usage-limit gate since Antigravity runs on Gemini quota.
 
 The delivered text is short: a first line naming the sender (a colleague Claude or a program, not the user) and the time, the subject, the body, and a two-line footer with the reply command and the rules for colleague mail. If mail cannot be delivered within a few minutes (the app may refuse to start another process, or the machine is asleep) it waits, the user gets one notification, the sending session gets a notice so it can try another way, and undelivered mail expires an hour after it arrived.
 
@@ -73,7 +74,7 @@ If you are a Claude Code session and your instructions point you here, this is a
 | Command | What it does |
 |---|---|
 | `sessions [Machine[:Desk] \| all[:Desk]] [--running]` | Lists the desktop sessions on a machine or desk (another machine's from its newest report), or on every machine for `all` or when left out. `--running` keeps only sessions with a process, which is what to check before moving a project folder. |
-| `send --to Machine[:Desk] (--for-session ID \| --new --name TEXT) --subject TEXT --body-file FILE` | Sends a message. `--to Machine` alone is that machine's Home desk; `--to all --new` reaches every other machine. `--expires-minutes N` overrides the default hour. `--signed FILE` attaches a signed-command envelope. |
+| `send --to Machine[:Desk] (--for-session ID \| --new --name TEXT) --subject TEXT --body-file FILE` | Sends a message. `--to Machine` alone is that machine's Home desk; `--to all --new` reaches every other machine. `--client claude\|antigravity` picks which app opens `--new`. `--expires-minutes N` overrides the default hour. `--signed FILE` attaches a signed-command envelope. |
 | `send --reply-to MESSAGE --body-file FILE` | Answers a message, to the session that sent it. |
 | `status MESSAGE` | Shows a message and its delivery record. |
 | `inbox [--all]` | Lists what waits undelivered on this machine. |
@@ -116,6 +117,7 @@ Optional pieces: `signed_mail.py` frames messages that carry an envelope signed 
 | `kick_every_minutes`, `heartbeat_minutes` | How often the prompt hook may restart a silent dispatcher (20), and how often the dispatcher logs a heartbeat line (60). |
 | `inject_max_chars` | Longer message bodies are cut at this length in the delivered text, which names the file with the full text (12000). |
 | `session_keep_days` | Sessions inactive longer than this are left out of the report that `sessions` shows (30). |
+| `default_client`, `antigravity_model` | Default app (`claude` or `antigravity`) for `--new` when `--client` is omitted, and model tier/id passed to Antigravity `CreateConversation` (`pro`). |
 
 Logs, the heartbeat and crash records stay on each machine in `~/.claude/claudemail/`, never in the synced folder.
 
@@ -131,7 +133,7 @@ python3 tests/e2e_v4.py /tmp/claudemail-scratch
 python3 -B tests/report_clock.py
 ```
 
-`tests/postman_reports.py` imports the separate Postman service and runs only where it sits beside ClaudeMail. `tests/timeout_expires.py` and `tests/signed_delivery.py` take the `mail.py` to test and a scratch folder (the second needs the Signed Commands verifier). `tests/desks.py` checks desk names on a scratch tree, with projects at several depths of grouping folders before and after a move, on any platform. `tests/inbox_probe.py` and `tests/windows_child_probe.py` are probes to run by hand on a real machine for the steps a sandbox cannot cover (the Windows named pipe, a child process under `pythonw`).
+`tests/postman_reports.py` imports the separate Postman service and runs only where it sits beside ClaudeMail. `tests/antigravity.py` checks Antigravity discovery, hooks, `--client antigravity`, `agentapi` delivery, unarchiving, reply routing, Claude usage-limit bypass, and the closed-app SQLite fallback against a fake `ConversationService` on any platform. `tests/timeout_expires.py` and `tests/signed_delivery.py` take the `mail.py` to test and a scratch folder (the second needs the Signed Commands verifier). `tests/desks.py` checks desk names on a scratch tree, with projects at several depths of grouping folders before and after a move, on any platform. `tests/inbox_probe.py` and `tests/windows_child_probe.py` are probes to run by hand on a real machine for the steps a sandbox cannot cover (the Windows named pipe, a child process under `pythonw`).
 
 From October on, changes to the live service were made the same way: each new check had to fail on a control copy of the previous code and pass on the candidate, and an independent reviewer read most diffs. The three large deploys of 2026-10-30 also ran as a canary on the live mailbox before the other machines took the file.
 

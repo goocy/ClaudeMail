@@ -46,10 +46,14 @@ import datetime
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
 import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from pathlib import Path
 
@@ -75,7 +79,7 @@ REPORTS = "reports"
 STATUS_SUFFIX = ".delivery.json"                                    # .status.json until v3: left alone
 GROUP_FOLDERS = ["Services", "Projects", "Tools"]
 PROJECTS = "Projects"                                               # its projects may sit below grouping folders
-HEADER_FIELDS = ["from", "from_session", "to", "for_session", "session_name", "subject", "sent", "id", "conversation",
+HEADER_FIELDS = ["from", "from_session", "to", "for_session", "session_name", "client", "subject", "sent", "id", "conversation",
                  "in_reply_to", "protocol", "expires_minutes"]
 HOOK_EVENTS = ["SessionStart", "UserPromptSubmit"]
 TASK_NAME = "Claude Mail Watcher"
@@ -297,11 +301,25 @@ def clean_id(value) -> str:
 
 
 DESKTOP_PREFIX = "local_"
+AG_PREFIX = "ag_"
+SESSION_PREFIXES = (DESKTOP_PREFIX, AG_PREFIX)
+AG_APP_DATA_DIR = Path(os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or (Path.home() / ".gemini" / "antigravity"))
+AG_CONFIG_DIR = Path.home() / ".gemini" / "config"
+AG_DAEMON_DIR = AG_APP_DATA_DIR / "daemon"
+AG_PROJECTS_DIR = AG_CONFIG_DIR / "projects"
+AG_SUMMARIES_DB = AG_APP_DATA_DIR / "conversation_summaries.db"
 
 
 def bare_id(value: str) -> str:
-    """A desktop id without its 'local_', for matching what a sender typed."""
-    return value[len(DESKTOP_PREFIX):] if value.startswith(DESKTOP_PREFIX) else value
+    """A desktop or Antigravity id without its prefix, for matching what a sender typed."""
+    for prefix in SESSION_PREFIXES:
+        if value.startswith(prefix):
+            return value[len(prefix):]
+    return value
+
+
+def is_ag_session(value: str) -> bool:
+    return bool(value) and value.startswith(AG_PREFIX)
 
 
 def python_command() -> str:
@@ -603,6 +621,280 @@ def post_to_session(entry: dict, payload: bytes) -> None:
         conn.sendall(payload)
 
 
+# ---------------------------------------------------------------- Antigravity
+
+def ag_hub() -> dict:
+    """The live Antigravity language server on this machine from ~/.gemini/antigravity/daemon/hub_*.json, or {}."""
+    if not AG_DAEMON_DIR.is_dir():
+        return {}
+    live = []
+    for path in AG_DAEMON_DIR.glob("hub_*.json"):
+        entry = read_written(path)
+        if not entry or "pid" not in entry or "httpPort" not in entry or "csrfToken" not in entry:
+            continue
+        if pid_alive(int(entry["pid"])):
+            live.append((path.stat().st_mtime, entry))
+    if not live:
+        return {}
+    live.sort(key=lambda item: item[0], reverse=True)
+    best = live[0][1]
+    return {"pid": int(best["pid"]), "http_port": int(best["httpPort"]), "csrf_token": str(best["csrfToken"]),
+            "version": str(best.get("lsVersion") or "")}
+
+
+def ag_agentapi_exe():
+    """Path to Antigravity's language_server binary (for `agentapi send-message`), or None."""
+    override = os.environ.get("ANTIGRAVITY_AGENTAPI_EXE", "").strip()
+    if override and Path(override).is_file():
+        return Path(override)
+    if sys.platform == "win32":
+        candidates = [Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "antigravity" / "resources" / "bin" / "language_server.exe"]
+    elif sys.platform == "darwin":
+        candidates = [Path("/Applications/Antigravity.app/Contents/Resources/bin/language_server"),
+                      Path.home() / "Applications" / "Antigravity.app" / "Contents/Resources/bin/language_server"]
+    else:
+        candidates = [Path("/usr/share/antigravity/resources/bin/language_server"),
+                      Path.home() / ".local" / "share" / "antigravity" / "resources/bin/language_server"]
+    return next((c for c in candidates if str(c) and c.is_file()), None)
+
+
+def ag_uri_to_path(uri: str) -> str:
+    if not uri:
+        return ""
+    parsed = urllib.parse.urlparse(uri)
+    if parsed.scheme.casefold() != "file":
+        return ""
+    path = urllib.parse.unquote(parsed.path)
+    if len(path) >= 3 and path[0] == "/" and path[1].isalpha() and path[2] == ":":
+        path = path[1:]
+    return path
+
+
+def ag_projects() -> dict:
+    """{project_id: {id, name, folders}} from ~/.gemini/config/projects/*.json."""
+    if not AG_PROJECTS_DIR.is_dir():
+        return {}
+    found = {}
+    for path in AG_PROJECTS_DIR.glob("*.json"):
+        record = read_written(path)
+        if not record or "id" not in record:
+            continue
+        folders = []
+        for res in (record.get("projectResources") or {}).get("resources") or []:
+            uri = res.get("folderUri") or (res.get("gitFolder") or {}).get("folderUri") or ""
+            folder = ag_uri_to_path(uri)
+            if folder:
+                folders.append(folder)
+        found[record["id"]] = {"id": record["id"], "name": record.get("name") or "", "folders": folders}
+    return found
+
+
+def norm_folder_key(folder: str) -> str:
+    p = Path(folder)
+    try:
+        text = str(p.resolve()) if p.exists() else str(folder)
+    except OSError:
+        text = str(folder)
+    return text.replace(chr(92), "/").rstrip("/").casefold()
+
+
+def ag_project_for_folder(folder: str, projects: dict) -> str:
+    wanted = norm_folder_key(folder)
+    for pid, info in projects.items():
+        if any(norm_folder_key(f) == wanted for f in info["folders"]):
+            return pid
+    return ""
+
+
+def ag_rpc(hub: dict, method: str, payload: dict, timeout: int = 15) -> dict:
+    url = "http://127.0.0.1:" + str(hub["http_port"]) + "/product.v1.ConversationService/" + method
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Connect-Protocol-Version": "1",
+                 "x-antigravity-csrf-token": hub["csrf_token"]},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def ag_parse_time(value: str) -> datetime.datetime:
+    """Parse RFC 3339 / SQLite timestamps (including nanosecond precision and trailing 'Z') on Python 3.8+."""
+    s = value.strip().replace(" ", "T")
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    date_part, sep, rest = s.partition("T")
+    assert sep, "unexpected Antigravity timestamp: " + repr(value)
+    hms, sign, tz = rest.partition("+")
+    if sign:
+        tz = "+" + tz
+    else:
+        hms, sign, tz = rest.partition("-")
+        if sign:
+            tz = "-" + tz
+    whole = hms.partition(".")[0]
+    dt = datetime.datetime.fromisoformat(date_part + "T" + whole + tz)
+    return dt.astimezone() if dt.tzinfo is not None else dt.astimezone()
+
+
+def ag_summary_folders() -> dict:
+    if not AG_SUMMARIES_DB.is_file():
+        return {}
+    found = {}
+    try:
+        conn = sqlite3.connect("file:" + AG_SUMMARIES_DB.as_posix() + "?mode=ro", uri=True, timeout=2)
+        try:
+            for cid, uris_json in conn.execute("SELECT conversation_id, workspace_uris FROM conversation_summaries"):
+                try:
+                    uris = json.loads(uris_json) if uris_json else []
+                except ValueError:
+                    uris = []
+                for u in uris:
+                    path = ag_uri_to_path(u)
+                    if path:
+                        found[cid] = path
+                        break
+        finally:
+            conn.close()
+    except sqlite3.OperationalError:
+        return {}
+    return found
+
+
+def ag_sessions() -> dict:
+    """{ag_<id>: record} for Antigravity conversations on this machine (live RPC when running, SQLite fallback when closed)."""
+    projects = ag_projects()
+    hub = ag_hub()
+    found = {}
+    if hub:
+        summary_folders = ag_summary_folders()
+        token = ""
+        try:
+            while True:
+                payload = {"pageSize": 100, "includeArchived": False}
+                if token:
+                    payload["pageToken"] = token
+                resp = ag_rpc(hub, "ListConversations", payload)
+                for conv in resp.get("conversations") or []:
+                    cid = conv["id"]
+                    meta = conv.get("metadata") or {}
+                    if meta.get("parentConversationId"):
+                        continue
+                    ann = conv.get("annotations") or {}
+                    st = conv.get("state") or {}
+                    pid = meta.get("projectId") or ""
+                    proj_folders = (projects.get(pid) or {}).get("folders") or []
+                    folder = proj_folders[0] if proj_folders else (summary_folders.get(cid) or display(Path.home()))
+                    run_state = st.get("runState") or ""
+                    state = "busy" if run_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING") else "idle"
+                    updated = st.get("updateTime") or meta.get("createTime") or ""
+                    last_active = ag_parse_time(updated).isoformat(timespec="seconds") if updated else now_iso()
+                    found[AG_PREFIX + cid] = {
+                        "sessionId": AG_PREFIX + cid, "agId": cid, "projectId": pid, "cwd": folder,
+                        "title": ann.get("title") or st.get("summary") or "",
+                        "state": state, "last_active": last_active, "doing": st.get("summary") or "",
+                        "isArchived": bool(ann.get("archived")),
+                    }
+                token = resp.get("nextPageToken") or ""
+                if not token:
+                    return found
+        except (OSError, urllib.error.URLError, ValueError):
+            found = {}
+    if not AG_SUMMARIES_DB.is_file():
+        return {}
+    try:
+        conn = sqlite3.connect("file:" + AG_SUMMARIES_DB.as_posix() + "?mode=ro", uri=True, timeout=2)
+        try:
+            archived = {r[0] for r in conn.execute("SELECT DISTINCT conversation_id FROM conversations_fts WHERE archived = 1")}
+            rows = conn.execute(
+                "SELECT conversation_id, title, preview, workspace_uris, project_id, last_modified_time "
+                "FROM conversation_summaries WHERE parent_conversation_id = '' AND killed = 0"
+            ).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.OperationalError:
+        return {}
+    for cid, title, preview, uris_json, pid, mtime in rows:
+        if cid in archived:
+            continue
+        proj_folders = (projects.get(pid or "") or {}).get("folders") or []
+        folder = proj_folders[0] if proj_folders else ""
+        if not folder and uris_json:
+            try:
+                for u in json.loads(uris_json):
+                    folder = ag_uri_to_path(u)
+                    if folder:
+                        break
+            except ValueError:
+                pass
+        folder = folder or display(Path.home())
+        last_active = ag_parse_time(mtime).isoformat(timespec="seconds") if mtime else now_iso()
+        found[AG_PREFIX + cid] = {
+            "sessionId": AG_PREFIX + cid, "agId": cid, "projectId": pid or "", "cwd": folder,
+            "title": title or preview or "", "state": "closed", "last_active": last_active,
+            "doing": preview or "", "isArchived": False,
+        }
+    return found
+
+
+def ag_get_conversation(hub: dict, ag_id: str) -> tuple:
+    """(conversation dict or None, error reason). HTTP 404 returns (None, '')."""
+    try:
+        return ag_rpc(hub, "GetConversation", {"conversationId": ag_id}), ""
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", "replace")
+        if exc.code == 404:
+            return None, ""
+        return None, "Antigravity GetConversation failed (HTTP " + str(exc.code) + ": " + " ".join(body.split())[:200] + ")"
+    except (OSError, urllib.error.URLError, ValueError) as problem:
+        return None, "Antigravity GetConversation failed (" + repr(problem) + ")"
+
+
+def ag_send_message(hub: dict, ag_id: str, title: str, content: str) -> str:
+    exe = ag_agentapi_exe()
+    if exe is None:
+        return "Antigravity's language_server binary was not found on this machine"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("ANTIGRAVITY_")}
+    env["ANTIGRAVITY_LS_ADDRESS"] = "127.0.0.1:" + str(hub["http_port"])
+    env["ANTIGRAVITY_CSRF_TOKEN"] = hub["csrf_token"]
+    try:
+        run = subprocess.run(
+            [str(exe), "agentapi", "send-message", "--title=" + title, ag_id, content],
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace",
+            timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except subprocess.TimeoutExpired:
+        return "Antigravity agentapi send-message did not finish within a minute"
+    except OSError as problem:
+        return "could not run Antigravity language_server (" + repr(problem) + ")"
+    if run.returncode != 0:
+        return ("Antigravity send-message failed (exit " + str(run.returncode) + ": "
+                + " ".join((run.stdout + run.stderr).split())[:300] + ")")
+    try:
+        data = json.loads(run.stdout)
+    except ValueError:
+        return ""
+    if isinstance(data, dict) and data.get("error"):
+        return "Antigravity send-message refused: " + str(data["error"])[:300]
+    return ""
+
+
+def ag_create_conversation(hub: dict, project_id: str, title: str, model: str, prompt_text: str) -> tuple:
+    payload = {"title": title, "tags": ["claudemail"], "prompt": [{"text": prompt_text}]}
+    if project_id:
+        payload["projectId"] = project_id
+    if model:
+        payload["model"] = model
+    try:
+        resp = ag_rpc(hub, "CreateConversation", payload)
+        return AG_PREFIX + resp["conversation"]["id"], ""
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", "replace")
+        return "", "Antigravity CreateConversation failed (HTTP " + str(exc.code) + ": " + " ".join(body.split())[:200] + ")"
+    except (OSError, urllib.error.URLError, ValueError, KeyError) as problem:
+        return "", "Antigravity CreateConversation failed (" + repr(problem) + ")"
+
+
 # ---------------------------------------------------------------- this session (prompt hook, whoami)
 
 def session_file(session: str) -> Path:
@@ -623,32 +915,56 @@ def start_folder(hook_input: dict) -> str:
 
 
 def cmd_hook(args, config: dict) -> None:
-    """SessionStart and UserPromptSubmit: record this session's desk and Claude process, which LeaseResources reads to
-    tell whose lease a job is, and make sure the desk's folder exists. Headless runs (`claude -p`) are left out."""
+    """SessionStart and UserPromptSubmit: record this session's desk and process, which LeaseResources reads to
+    tell whose lease a job is, and make sure the desk's folder exists. Supports both Claude Code and Antigravity hooks."""
     if os.environ.get("CLAUDE_CODE_SESSION_ATTENDED", "").strip() == "0":
         return
-    hook_input = json.loads(sys.stdin.read())
-    session = clean_id(hook_input["session_id"])
+    raw = sys.stdin.buffer.read().decode("utf-8-sig", errors="replace").strip()
+    hook_input = json.loads(raw) if raw else {}
+    is_ag = "conversationId" in hook_input
+    if is_ag:
+        session = AG_PREFIX + clean_id(hook_input["conversationId"])
+        ws_paths = [p for p in (hook_input.get("workspacePaths") or []) if p and Path(p).is_dir()]
+        folder = ws_paths[0] if ws_paths else str(hook_input.get("cwd") or os.getcwd())
+    else:
+        session = clean_id(hook_input["session_id"])
+        folder = start_folder(hook_input)
     path = session_file(session)
     record = read_json(path) if path.is_file() else {"session": session, "started": now_iso()}
-    record["folder"] = start_folder(hook_input)
+    record["folder"] = folder
     record["desk"] = desk_for(record["folder"])
     record["last_active"] = now_iso()
-    if os.environ.get("CLAUDE_PID", "").strip().isdigit():
+    if is_ag:
+        record["client"] = "antigravity"
+    elif os.environ.get("CLAUDE_PID", "").strip().isdigit():
         record["claude_pid"] = int(os.environ["CLAUDE_PID"])
     write_json(path, record)
     machine = this_machine(config)
     desk_dir(machine, record["desk"]).mkdir(parents=True, exist_ok=True)
-    check_dispatcher(machine, config)
+    warning = check_dispatcher(machine, config)
+    if is_ag:
+        out = {"injectSteps": [{"systemMessage": {"systemMessage": warning}}]} if warning else {}
+        print(json.dumps(out))
+    elif warning:
+        print(warning)
 
 
 def session_desk(config: dict) -> tuple:
     """(machine, desk, address) of the calling session: its recorded desk, else the desk of the current folder; its
-    address is its desktop id, which stays when the app gives it a new CLI id, or the CLI id outside the app."""
+    address is its desktop id, CLI id, or Antigravity conversation id ('ag_<id>')."""
     cli = clean_id(os.environ.get("CLAUDE_CODE_SESSION_ID", ""))
-    path = session_file(cli) if cli else None
-    desk = read_json(path)["desk"] if path is not None and path.is_file() else desk_for(os.getcwd())
-    return this_machine(config), desk, clean_id(os.environ.get("CLAUDE_CODE_HOST_SESSION_ID", "")) or cli
+    host = clean_id(os.environ.get("CLAUDE_CODE_HOST_SESSION_ID", ""))
+    if cli or host:
+        path = session_file(cli) if cli else None
+        desk = read_json(path)["desk"] if path is not None and path.is_file() else desk_for(os.getcwd())
+        return this_machine(config), desk, host or cli
+    ag = clean_id(os.environ.get("ANTIGRAVITY_CONVERSATION_ID", ""))
+    if ag:
+        ag_id = AG_PREFIX + ag
+        path = session_file(ag_id)
+        desk = read_json(path)["desk"] if path.is_file() else desk_for(os.getcwd())
+        return this_machine(config), desk, ag_id
+    return this_machine(config), desk_for(os.getcwd()), ""
 
 
 def cmd_whoami(args, config: dict) -> None:
@@ -657,7 +973,7 @@ def cmd_whoami(args, config: dict) -> None:
         print(machine + ":" + desk)                         # for scripts: desk names may contain spaces
         return
     print("machine " + machine)
-    print("session " + (session or "unknown (CLAUDE_CODE_SESSION_ID is not set)"))
+    print("session " + (session or "unknown (CLAUDE_CODE_SESSION_ID / ANTIGRAVITY_CONVERSATION_ID is not set)"))
     print("desk    " + machine + ":" + desk)
 
 
@@ -668,17 +984,19 @@ def cmd_desk_of(args, config: dict) -> None:
 
 # ---------------------------------------------------------------- what runs where (reports)
 
-def session_listing(config: dict) -> tuple:
-    """(sessions, desks) of this machine for its report: every desktop session that is not archived and was active
-    within session_keep_days, newest first, and {desk: the folder a new session for it starts in}, from all sessions
-    including archived ones, plus Home."""
+def session_listing(config: dict, ag: dict = None) -> tuple:
+    """(sessions, desks) of this machine for its report: every Claude Desktop and Antigravity session that is not
+    archived and was active within session_keep_days, newest first, and {desk: the folder a new session for it starts
+    in}, from all sessions including archived ones, plus Home."""
     running = running_sessions()
     keep = 86400 * float(config["session_keep_days"])
-    sessions, desks = [], {HOME_DESK: display(Path.home())}
+    sessions, desks, desk_times = [], {HOME_DESK: display(Path.home())}, {}
     for host, record in sorted(desktop_sessions().items(), key=lambda item: item[1]["lastActivityAt"]):
         desk = store_desk(record["cwd"])
+        ts = record["lastActivityAt"] / 1000.0
         desks[desk] = record["cwd"]                          # the newest session's folder wins
-        active = datetime.datetime.fromtimestamp(record["lastActivityAt"] / 1000).astimezone()
+        desk_times[desk] = ts
+        active = datetime.datetime.fromtimestamp(ts).astimezone()
         if record["isArchived"] or time.time() - active.timestamp() > keep:
             continue
         summary = record.get("postTurnSummary") or {}
@@ -686,8 +1004,22 @@ def session_listing(config: dict) -> tuple:
         sessions.append({"session": host, "desk": desk, "folder": record["cwd"], "title": record.get("title") or "",
                          "state": running[host]["status"] if host in running else "closed", "cli": cli_ids(record),
                          "last_active": active.isoformat(timespec="seconds"),
-                         "doing": " ".join(str(wrap.get("description") or summary.get("status_detail") or "").split())[:200]})
-    sessions.reverse()
+                         "doing": " ".join(str(wrap.get("description") or summary.get("status_detail") or "").split())[:200],
+                         "client": "claude"})
+    ag = ag_sessions() if ag is None else ag
+    for sid, record in sorted(ag.items(), key=lambda item: ag_parse_time(item[1]["last_active"]).timestamp()):
+        desk = store_desk(record["cwd"])
+        active = ag_parse_time(record["last_active"])
+        ts = active.timestamp()
+        if desk not in desk_times or ts >= desk_times[desk]:
+            desks[desk] = record["cwd"]
+            desk_times[desk] = ts
+        if record["isArchived"] or time.time() - ts > keep:
+            continue
+        sessions.append({"session": sid, "desk": desk, "folder": record["cwd"], "title": record["title"],
+                         "state": record["state"], "cli": [], "last_active": active.isoformat(timespec="seconds"),
+                         "doing": " ".join(str(record["doing"]).split())[:200], "client": "antigravity"})
+    sessions.sort(key=lambda s: (datetime.datetime.fromisoformat(s["last_active"]).timestamp(), s["session"]), reverse=True)
     return sessions, desks
 
 
@@ -975,6 +1307,10 @@ def cmd_send(args, config: dict) -> None:
     if new_session and sender_session and not name:
         raise SystemExit("No name: give --name with a short title for the new session (what its sidebar row will say).")
     header["session_name"] = name
+    client = args.client or ""
+    if client and (args.for_session is not None or args.reply_to):
+        raise SystemExit("--client chooses the app for --new; an existing session already belongs to its app.")
+    header["client"] = client
     if not header["subject"]:
         raise SystemExit("No subject: give --subject.")
     if args.signed:
@@ -1084,11 +1420,13 @@ def resolve_recipients(args, config: dict, sender: str, sender_session: str) -> 
 
 def same_machine_route(machine: str, session: str, sender: str, sender_session: str, via_mail: bool) -> None:
     """The user, 2026-12-03: "ensure that sessions prefer using the internal message command if they're running on the
-    same computer". A Claude session writing to a session that runs on its own machine is refused and given the name
-    Claude Code's SendMessage takes: the same inbox, without a file, a sync or the delivery framing. ClaudeMail stays the
-    route here for a session that is closed (it is opened), for --new, for programs, and with --via-mail, when the
-    message must stay a file or SendMessage cannot reach the session."""
+    same computer". A Claude session writing to a Claude session that runs on its own machine is refused and given the
+    name Claude Code's SendMessage takes: the same inbox, without a file, a sync or the delivery framing. ClaudeMail
+    stays the route here for Antigravity sessions, for a session that is closed (it is opened), for --new, for
+    programs, and with --via-mail, when the message must stay a file or SendMessage cannot reach the session."""
     if machine != sender or not sender_session or not session or via_mail:
+        return
+    if is_ag_session(sender_session) or is_ag_session(session):
         return
     entry = running_sessions().get(session)
     if entry is None:
@@ -1195,12 +1533,12 @@ def tree_folders(desk: str) -> list:
     return [str(c) for c in candidates if c.is_dir() and desk_for(str(c)).casefold() == wanted]
 
 
-def desk_folder(desk: str, desktop: dict) -> tuple:
+def desk_folder(desk: str, desktop: dict, ag: dict = None) -> tuple:
     """The folder a new session for this desk starts in. Home: the home folder. A desk of the synced tree: its folder
     there (since 2026-10-30; before, the newest session's folder, which on Moosfels was the retired Steward's, removed
     that morning, so mail for a new session on its ClaudeMail desk waited for the user). Two folders that are the same
-    desk (two dated folders of one name) are not guessed between. A desk outside the tree: the newest desktop
-    session's folder on it, any age, archived included. (folder, '') or ('', why there is none)."""
+    desk (two dated folders of one name) are not guessed between. A desk outside the tree: the newest desktop or
+    Antigravity session's folder on it, any age, archived included. (folder, '') or ('', why there is none)."""
     if desk.casefold() == HOME_DESK.casefold():
         return str(Path.home()), ""
     synced = tree_folders(desk)
@@ -1208,8 +1546,12 @@ def desk_folder(desk: str, desktop: dict) -> tuple:
         return "", "the desk " + desk + " is more than one folder here (" + ", ".join(synced) + "), and none is picked"
     if synced:
         return synced[0], ""
-    folders = [r["cwd"] for r in sorted(desktop.values(), key=lambda r: r["lastActivityAt"])
-               if store_desk(r["cwd"]).casefold() == desk.casefold()]
+    candidates = [(r["lastActivityAt"] / 1000.0, r["cwd"]) for r in desktop.values()
+                  if store_desk(r["cwd"]).casefold() == desk.casefold()]
+    candidates += [(ag_parse_time(r["last_active"]).timestamp(), r["cwd"]) for r in (ag or {}).values()
+                   if store_desk(r["cwd"]).casefold() == desk.casefold()]
+    candidates.sort(key=lambda item: item[0])
+    folders = [cwd for _, cwd in candidates]
     if folders and MAILBOX_ROOT.resolve() in Path(folders[-1]).resolve().parents:
         return "", ("the desk " + desk + " was last used in " + folders[-1] + ", inside ClaudeMail's mailbox (a retired"
                     " role's folder), where no session is started")
@@ -1353,10 +1695,11 @@ def stamped_status(machine: str, desk: str, message: Path, header: dict, config:
     return status
 
 
-def deliver(machine: str, desk: str, message: Path, config: dict, running: dict, desktop: dict, limit: dict) -> None:
+def deliver(machine: str, desk: str, message: Path, config: dict, running: dict, desktop: dict, limit: dict,
+            ag: dict = None) -> None:
     """Move one message on: delivered to its running session, or that session opened, or a new one; after open_minutes
-    without success it waits for the user, and is tried again every retry_minutes. While this machine's account is at
-    its usage limit (`limit`, from current_limit) it waits instead (wait_for_limit)."""
+    without success it waits for the user, and is tried again every retry_minutes. While this machine's Claude account
+    is at its usage limit (`limit`, from current_limit) Claude mail waits (wait_for_limit); Antigravity mail bypasses it."""
     try:
         header, _ = read_message(message)
     except UnicodeDecodeError:
@@ -1390,9 +1733,12 @@ def deliver(machine: str, desk: str, message: Path, config: dict, running: dict,
         write_status(target, dict(status, state="expired", expired_at=now_iso()))
         move(message, target)
         return log(machine, "held " + message.name + " on " + desk + ": it expired undelivered at " + status["expires"])
+    target = status.get("session") or header.get("for_session", "")
+    client = (header.get("client") or config["default_client"]).casefold()
+    if is_ag_session(target) or (not target and client == "antigravity"):
+        return deliver_antigravity(machine, desk, message, header, status, config, desktop, ag or {})
     if limit:
         return wait_for_limit(machine, desk, message, header, status, limit)
-    target = status.get("session") or header.get("for_session", "")
     alias = alias_of(target) if target not in running and find_desktop(desktop, target) is None else {}
     if alias and not header["from"].endswith(":" + DISPATCHER):  # a notice about mail the alias never sent is set aside below
         target = alias["session"]                            # gone from here: the session opened for its earlier mail
@@ -1473,6 +1819,82 @@ def deliver(machine: str, desk: str, message: Path, config: dict, running: dict,
         return to_user(machine, desk, message, header, dict(status, session=""), why)
     log(machine, "opened a new session " + session[:8] + " on " + desk + " for " + message.name
         + (" (the session it names is under the account " + status["meant_account"] + ")" if status["meant_account"] else ""))
+
+
+def deliver_antigravity(machine: str, desk: str, message: Path, header: dict, status: dict, config: dict,
+                        desktop: dict, ag: dict) -> None:
+    """Deliver a message to an existing Antigravity conversation (via agentapi send-message) or open a new one
+    (via ConversationService/CreateConversation). Bypasses Claude's usage limit."""
+    target = status.get("session") or header.get("for_session", "")
+    hub = ag_hub()
+    if status["state"] == WAITING_FOR_USER and age(status["tried"]) < 60 * float(config["retry_minutes"]):
+        if not (hub and target and target in ag and ag[target]["state"] != "closed"):
+            return
+    if not hub:
+        return to_user(machine, desk, message, header, status,
+                       "Antigravity is not running on this machine; open Antigravity and the message follows")
+    conv = None
+    if target:
+        conv, why = ag_get_conversation(hub, bare_id(target))
+        if why:
+            return to_user(machine, desk, message, header, status, why)
+        if conv is None:
+            alias = alias_of(target)
+            if alias and not header["from"].endswith(":" + DISPATCHER):
+                target = alias["session"]
+                conv, why = ag_get_conversation(hub, bare_id(target))
+                if why:
+                    return to_user(machine, desk, message, header, status, why)
+    if conv is not None:
+        if (conv.get("annotations") or {}).get("archived"):
+            try:
+                ag_rpc(hub, "UpdateConversation", {"conversationId": bare_id(target), "annotations": {"archived": False}})
+            except (OSError, urllib.error.URLError, ValueError) as problem:
+                return to_user(machine, desk, message, header, status,
+                               "could not unarchive Antigravity session (" + repr(problem) + ")")
+        claimed = message.parent / READ / message.name
+        text = delivery_text(machine, desk, claimed, message.read_text(encoding="utf-8"), config,
+                             status.get("meant_for", ""), "opened" in status, status.get("meant_account", ""),
+                             source=message)
+        claimed.parent.mkdir(exist_ok=True)
+        move(message, claimed)
+        why = ag_send_message(hub, bare_id(target), header["subject"], text)
+        if why:
+            move(claimed, message)
+            return to_user(machine, desk, message, header, status, why)
+        move(status_path(message), status_path(claimed))
+        write_status(claimed, dict(status, state="delivered", delivered_to=target, delivered_at=now_iso()))
+        log(machine, "delivered " + message.name + " to Antigravity session " + bare_id(target)[:8])
+        return
+    if target and header["from"].endswith(":" + DISPATCHER):
+        claimed = message.parent / READ / message.name
+        claimed.parent.mkdir(exist_ok=True)
+        move(message, claimed)
+        write_status(claimed, dict(status, state="set aside", reason="a notice for a session that is not on this machine"))
+        return log(machine, "set aside the notice " + message.name + ": session " + target + " is not on this machine")
+    folder, why = desk_folder(desk, desktop, ag)
+    if not folder:
+        return to_user(machine, desk, message, header, status, why)
+    project_id = ag_project_for_folder(folder, ag_projects())
+    if not project_id and desk.casefold() != HOME_DESK.casefold():
+        return to_user(machine, desk, message, header, status,
+                       "no Antigravity project is registered for " + folder + "; add it in Antigravity and the message follows")
+    meant_for = header.get("for_session", "")
+    claimed = message.parent / READ / message.name
+    title = " ".join((header.get("session_name") or header["subject"]).split())
+    text = delivery_text(machine, desk, claimed, message.read_text(encoding="utf-8"), config,
+                         meant_for, True, "", source=message)
+    claimed.parent.mkdir(exist_ok=True)
+    move(message, claimed)
+    new_id, why = ag_create_conversation(hub, project_id, title, config["antigravity_model"], text)
+    if why:
+        move(claimed, message)
+        return to_user(machine, desk, message, header, status, why)
+    if meant_for:
+        record_alias(meant_for, new_id)
+    move(status_path(message), status_path(claimed))
+    write_status(claimed, dict(status, state="delivered", opened=now_iso(), delivered_to=new_id, delivered_at=now_iso()))
+    log(machine, "opened and delivered " + message.name + " to new Antigravity session " + bare_id(new_id)[:8] + " on " + desk)
 
 
 def wait_for_limit(machine: str, desk: str, message: Path, header: dict, status: dict, limit: dict) -> None:
@@ -1806,7 +2228,7 @@ def failure_signature(code: int, stderr: str) -> str:
     return lines[-1].partition(":")[0].strip() + " at " + name + ":" + number + " in " + function.strip()
 
 
-def due(message: Path, status: dict, running: dict, version: str, config: dict, limit: dict) -> bool:
+def due(message: Path, status: dict, running: dict, version: str, config: dict, limit: dict, ag: dict = None) -> bool:
     """Whether a pass has anything to do for this message, decided in the dispatcher so that mail that only waits costs
     no process: a failed one waits for new code, an opening or waiting one for its session to run or its timer, one
     waiting for the usage limit for the reset or its expiry."""
@@ -1814,10 +2236,18 @@ def due(message: Path, status: dict, running: dict, version: str, config: dict, 
         return True
     if status["state"] == FAILED:
         return status["version"] != version
-    if status["state"] == LIMITED and limit:
-        return datetime.datetime.fromisoformat(status["expires"]) <= datetime.datetime.now().astimezone()
-    target = status.get("session") or read_message(message)[0].get("for_session", "")
+    header, _ = read_message(message)
+    target = status.get("session") or header.get("for_session", "")
+    client = (header.get("client") or config["default_client"]).casefold()
+    is_ag = is_ag_session(target) or (not target and client == "antigravity")
+    if status["state"] == LIMITED:
+        if is_ag:
+            return True
+        if limit:
+            return datetime.datetime.fromisoformat(status["expires"]) <= datetime.datetime.now().astimezone()
     if target in running or status.get("host", "") in running:
+        return True
+    if ag and target in ag and ag[target]["state"] != "closed":
         return True
     if status["state"] == "opening":
         return age(status["opened"]) >= 60 * float(config["open_minutes"])
@@ -1827,7 +2257,7 @@ def due(message: Path, status: dict, running: dict, version: str, config: dict, 
 
 
 def deliver_isolated(machine: str, desk: str, message: Path, running: dict, desktop: dict, version: str, config: dict,
-                     limit: dict) -> None:
+                     limit: dict, ag: dict = None) -> None:
     """One message is delivered by its own short-lived process, `mail.py deliver-one`, given the snapshot and the config
     it needs on stdin, so that a fault in delivering it fails that message and not the machine (design R4e, decided with
     the user on 2026-10-30: "Yes, do both"; on 2026-10-28 one record stopped all mail on Altiplano for 10 hours and on
@@ -1835,11 +2265,12 @@ def deliver_isolated(machine: str, desk: str, message: Path, running: dict, desk
     child that fails outside `deliver` (a mail.py half written by Resilio, a broken config) would fail every message
     alike: that ends the dispatcher instead, so the crash loop shows and no message is marked."""
     status = read_status(message)
-    if not due(message, status, running, version, config, limit):
+    if not due(message, status, running, version, config, limit, ag):
         return
     write_json(local_heartbeat(), {"pid": os.getpid(), "version": version, "updated": now_iso()})   # children may be slow
     job = {"machine": machine, "desk": desk, "message": str(message), "running": running, "desks": DESK_CACHE,
-           "config": config, "limit": limit, "desktop": {k: {f: r[f] for f in SLIM_RECORD if f in r} for k, r in desktop.items()}}
+           "config": config, "limit": limit, "ag": ag or {},
+           "desktop": {k: {f: r[f] for f in SLIM_RECORD if f in r} for k, r in desktop.items()}}
     try:
         run = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "deliver-one"],
                              input=json.dumps(job, ensure_ascii=True), capture_output=True, encoding="utf-8",
@@ -1900,7 +2331,8 @@ def cmd_deliver_one(args, config: dict) -> None:
     """The child of deliver_isolated: one message, from the snapshot on stdin. Its failure ends only this process."""
     job = json.loads(sys.stdin.read())
     DESK_CACHE.update(job["desks"])
-    deliver(job["machine"], job["desk"], Path(job["message"]), job["config"], job["running"], job["desktop"], job["limit"])
+    deliver(job["machine"], job["desk"], Path(job["message"]), job["config"], job["running"], job["desktop"], job["limit"],
+            job["ag"] if "ag" in job else {})
 
 
 def dispatch_loop(machine: str, version: str) -> None:
@@ -1911,13 +2343,13 @@ def dispatch_loop(machine: str, version: str) -> None:
     while True:
         config = load_config()
         write_json(local_heartbeat(), {"pid": os.getpid(), "version": version, "updated": now_iso()})
-        running, desktop = running_sessions(), desktop_sessions()
+        running, desktop, ag = running_sessions(), desktop_sessions(), ag_sessions()
         scan = time.time() - last_scan >= float(config["limit_scan_seconds"])
         limit = current_limit(machine, running, scan)
         last_scan = time.time() if scan else last_scan
         for folder in desk_folders(machine):
             for message in waiting_in(folder):
-                deliver_isolated(machine, folder.name, message, running, desktop, version, config, limit)
+                deliver_isolated(machine, folder.name, message, running, desktop, version, config, limit, ag)
         new_code = code_version() != version
         if new_code and code_compiles():
             log(machine, "mail.py changed; dispatcher restarting onto the new code")
@@ -1928,7 +2360,7 @@ def dispatch_loop(machine: str, version: str) -> None:
             if settings:
                 notify(machine, "Claude Code settings unreadable", settings)
             write_json(told, {"problem": settings, "at": now_iso()})
-        sessions, desks = session_listing(config)
+        sessions, desks = session_listing(config, ag)
         listing = {"sessions": sessions, "desks": desks, "undelivered": undelivered(machine), "settings_problem": settings,
                    "new_code_does_not_compile": new_code,
                    "usage_limit": {k: limit[k] for k in ("resets_at", "kind", "text")} if limit else {}}
@@ -1982,28 +2414,28 @@ def cmd_watch(args, config: dict) -> None:
         time.sleep(30)
 
 
-def check_dispatcher(machine: str, config: dict) -> None:
-    """From the prompt hook, at most every kick_every_minutes: if this machine's dispatcher is crash-looping, say so in
-    the session (a restart would only crash again); else if it has not reported for three minutes, restart its task
-    in the background."""
+def check_dispatcher(machine: str, config: dict) -> str:
+    """From the prompt hook, at most every kick_every_minutes: if this machine's dispatcher is crash-looping, return the
+    warning (a restart would only crash again); else if it has not reported for three minutes, restart its task in the
+    background."""
     beat, marker, crash = local_heartbeat(), LOCAL_DIR / "kick.json", LOCAL_DIR / CRASH_FILE
     looping = crash.is_file() and age(read_json(crash)["last"]) < 180
     if not looping and beat.is_file() and age(read_json(beat)["updated"]) < 180:
-        return
+        return ""
     if marker.is_file() and age(read_json(marker)["at"]) < 60 * float(config["kick_every_minutes"]):
-        return
+        return ""
     write_json(marker, {"at": now_iso()})
     if not looping:
         log(machine, "the dispatcher has not reported for " + (str(int(age(read_json(beat)["updated"]) // 60)) + " minutes"
                                                               if beat.is_file() else "ever") + "; restarting its watcher")
     if looping:
-        print("ClaudeMail on " + machine + ": the " + crash_line(read_json(crash)) + ". The traceback is in "
-              + display(LOG_DIR) + "; tell the user if this session cannot fix it.")
-        return
+        return ("ClaudeMail on " + machine + ": the " + crash_line(read_json(crash)) + ". The traceback is in "
+                + display(LOG_DIR) + "; tell the user if this session cannot fix it.")
     flags = (subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
              if sys.platform == "win32" else 0)
     subprocess.Popen([sys.executable, "-B", str(SCRIPT), "kick"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, creationflags=flags, start_new_session=(sys.platform != "win32"))
+    return ""
 
 
 def cmd_kick(args, config: dict) -> None:
@@ -2065,6 +2497,7 @@ def main() -> None:
     p.add_argument("--for-session", help="the session this is for (`sessions` lists them): 8+ characters of its id after 'local_'")
     p.add_argument("--new", action="store_true", help="for a new session in the desk's folder")
     p.add_argument("--name", help="with --new: the new session's title, proposed by the sender (required from a session)")
+    p.add_argument("--client", choices=["claude", "antigravity"], help="with --new: which app opens the new session")
     p.add_argument("--subject")
     p.add_argument("--body-file")
     p.add_argument("--reply-to", help="path or id of the message being answered; goes to the session that sent it")
