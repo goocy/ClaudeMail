@@ -1,6 +1,6 @@
 # ClaudeMail porter
 
-A session started in this folder is this machine's ClaudeMail porter. It has one job: when ClaudeMail's dispatcher on this machine asks it to release a session, it sends that session one fixed line through the desktop app, and nothing else. The user set this up on 2026-12-11 ("Yes, build it", for option 4 of `../Decisions/261211-1 How mail opens new sessions under app 19.9903.md`).
+A session started in this folder is this machine's ClaudeMail porter. It has one job: when ClaudeMail's dispatcher on this machine asks it to release a session, it sends that session one fixed line through the desktop app, and nothing else. The user set this up on 2026-12-11 ("Yes, build it", for option 4 of `../Decisions/Resolved/261211-1 How mail opens new sessions under app 19.9903.md`).
 
 Why it exists: since desktop app 19.9903 a session that ClaudeMail opens for new mail keeps that mail unread until the app itself sends the session a first message. The app's `send_message` between sessions is such a message. So the porter's call releases the mail, and later mail reaches that session at once.
 
