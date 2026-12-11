@@ -106,6 +106,11 @@ ALIASES_FILE = "aliases.json"                                       # machine-lo
 REQUIRED_FIELDS = ["from", "subject", "sent", "id"]                 # what deliver needs; send checks the same
 V4_START = datetime.datetime(2026, 10, 26, 15, 48, tzinfo=datetime.timezone(datetime.timedelta(hours=-5)))
 HELD = "held"                                                       # set aside per desk: mail from before version 4, and expired mail
+PORTER_DESK = "Porter"                                              # the desk of each machine's porter session (release_holds)
+PORTER_FOLDER = SERVICE_DIR / "porter"                              # its folder: CLAUDE.md gives the role, '.desk' the desk
+HOLD_SECONDS = 30                                                   # an idle session that has not taken its mail this long holds it
+HOLD_WATCH_MINUTES = 30                                             # how long after delivery a message is watched for a hold
+RELEASE_TEXT = "ClaudeMail: a message for this session is waiting above; read it and act on it."
 APP_LOG = (Path(os.environ["LOCALAPPDATA"]) / "Claude" / "logs" / "main.log" if sys.platform == "win32"   # Moosfels, 2026-10-30
            else Path.home() / "Library" / "Logs" / "Claude" / "main.log")
 
@@ -1921,15 +1926,9 @@ def transcript_of(session: str):
     return found[0] if found else None
 
 
-def newest_turn(path: Path) -> dict:
-    """The newest assistant record in a transcript's tail that tells about the account's usage limit, as {at, limit}:
-    `limit` is {resets_at, kind, text} when that record is Claude Code's refusal at an account-wide limit ("error":
-    "rate_limit" with quotaLimits: resetsAt in epoch seconds, rateLimitType in ACCOUNT_LIMITS; all 34 of
-    LifeCoordinator's sessions of 2026-11-30 had one), and {} when it is a model's own answer. Passed over, as saying
-    nothing about the account: other API errors, a model's own limit (a rate_limit without quotaLimits, "You've reached
-    your Fable limit", 2 of 19 on Altiplano on 2026-12-03), and Claude Code's own records (model <synthetic>, such as
-    "No response requested." on a resume). {} when the tail holds none. The seek cuts the tail's first line, and the
-    last one may still be being written; every other line is a whole JSON record."""
+def tail_records(path: Path) -> list:
+    """The JSON records in the last TAIL_BYTES of a transcript. The seek cuts the tail's first line, and the last one may
+    still be being written; every other line is a whole JSON record."""
     with open(path, "rb") as fh:
         size = fh.seek(0, 2)
         fh.seek(max(0, size - TAIL_BYTES))
@@ -1942,7 +1941,18 @@ def newest_turn(path: Path) -> dict:
             records.append(json.loads(line))
         except ValueError:
             assert number == len(lines) - 1, "a transcript line that is not JSON in " + str(path)
-    for record in reversed(records):
+    return records
+
+
+def newest_turn(path: Path) -> dict:
+    """The newest assistant record in a transcript's tail that tells about the account's usage limit, as {at, limit}:
+    `limit` is {resets_at, kind, text} when that record is Claude Code's refusal at an account-wide limit ("error":
+    "rate_limit" with quotaLimits: resetsAt in epoch seconds, rateLimitType in ACCOUNT_LIMITS; all 34 of
+    LifeCoordinator's sessions of 2026-11-30 had one), and {} when it is a model's own answer. Passed over, as saying
+    nothing about the account: other API errors, a model's own limit (a rate_limit without quotaLimits, "You've reached
+    your Fable limit", 2 of 19 on Altiplano on 2026-12-03), and Claude Code's own records (model <synthetic>, such as
+    "No response requested." on a resume). {} when the tail holds none."""
+    for record in reversed(tail_records(path)):
         if record["type"] != "assistant":
             continue
         if "error" not in record:
@@ -2021,6 +2031,105 @@ def tell_limited_senders(machine: str, limit: dict) -> None:
         notice_to_sender(machine, message.parent.parent.name, message, header, "reached its session, whose turn then"
                          " ended at the account's usage limit (\"" + limit["text"] + "\"), so it was not acted on",
                          "Send it again after the reset, " + limit["resets_at"] + ".")
+
+
+def held_since(path: Path, ident: str):
+    """When a message posted into a session's inbox was queued there, if the session has not taken it since: the
+    timestamp of Claude Code's enqueue record whose text names the message, when no dequeue, remove, user or assistant
+    record follows it. '' when the session took it; None when the tail shows no enqueue of it (not written yet).
+    Since desktop app 19.9903 (Moosfels, 2026-12-10) a session the app imported by claude://resume, as every session
+    opened for --new mail is, keeps such mail unread until the app itself sends it a first message (decision 261211-1)."""
+    records = tail_records(path)
+    marks = [i for i, r in enumerate(records) if r["type"] == "queue-operation" and r["operation"] == "enqueue"
+             and "content" in r and isinstance(r["content"], str) and ident in r["content"]]
+    if not marks:
+        return None
+    if any(r["type"] in ("user", "assistant") or (r["type"] == "queue-operation" and r["operation"] in ("dequeue", "remove"))
+           for r in records[marks[-1] + 1:]):
+        return ""
+    return records[marks[-1]]["timestamp"]
+
+
+def transcript_age(value: str) -> float:
+    """Seconds since a transcript's timestamp, which is UTC with a 'Z' (fromisoformat reads that only from Python 3.11)."""
+    assert value.endswith("Z"), "a transcript timestamp not in UTC: " + value
+    return age(value[:-1] + "+00:00")
+
+
+def porter_of(desktop: dict):
+    """This machine's porter: the newest session of the app on the Porter desk that is not archived and has a
+    conversation, or None. The user starts it once in the app, in PORTER_FOLDER, so the app has seen it answer and never
+    holds its mail; its CLAUDE.md gives it the one job of release_holds."""
+    found = [r for r in desktop.values() if "cliSessionId" in r and not ("isArchived" in r and r["isArchived"])
+             and store_desk(r["cwd"]).casefold() == PORTER_DESK.casefold()]
+    return max(found, key=lambda r: r["lastActivityAt"]) if found else None
+
+
+def call_porter(machine: str, porter: dict, target: dict, message: Path, since: str) -> str:
+    """Mail the porter, as the dispatcher, to release the target session; returns the call's id."""
+    ident = new_message_id(machine)
+    fields = {"from": machine + ":" + DISPATCHER, "to": machine + ":" + PORTER_DESK, "for_session": porter["sessionId"],
+              "subject": "Porter call: release " + target["sessionId"], "sent": now_iso(), "id": ident, "conversation": ident}
+    body = ("Release session " + target["sessionId"] + (" ('" + target["title"] + "')" if "title" in target else "")
+            + ": ClaudeMail delivered "
+            + message_id(message) + " into it, and the desktop app has kept it there unread since " + since + ".\n\n"
+            "Call send_message with session_id " + target["sessionId"] + " and this message:\n" + RELEASE_TEXT)
+    write_new(desk_dir(machine, PORTER_DESK) / (ident + ".md"), format_message(fields, body))
+    return ident
+
+
+def release_holds(machine: str, running: dict, desktop: dict, config: dict) -> None:
+    """Mail that an idle session has kept unread for HOLD_SECONDS is released by the porter (decision 261211-1, option
+    4, built at the user's word of 2026-12-11, "Yes, build it"): the dispatcher mails the porter, and the porter calls the
+    app's send_message to the session, which makes the app send it a first message, after which it takes the mail and
+    every later one at once (live test on Stahlwerk 2026-12-11: taken 9 s after the porter's call arrived). When there is
+    no porter, or the mail is still kept open_minutes after the call, the user is notified once and the sender told."""
+    for record in (p for f in desk_folders(machine) for p in (f / READ).glob("*" + STATUS_SUFFIX)
+                   if time.time() - p.stat().st_mtime < 60 * HOLD_WATCH_MINUTES):
+        status = read_json(record)
+        if (status["state"] != "delivered" or "taken" in status or "unwatched" in status or "hold_told" in status
+                or is_ag_session(status["delivered_to"]) or status["delivered_to"] not in running):
+            continue
+        entry = running[status["delivered_to"]]
+        message = record.with_name(record.name[:-len(STATUS_SUFFIX)] + ".md")
+        transcript = transcript_of(entry["sessionId"])
+        since = held_since(transcript, message_id(message)) if transcript is not None and entry["status"] == "idle" else None
+        if since is None and transcript is not None and entry["status"] == "idle" and age(status["delivered_at"]) > 2 * HOLD_SECONDS:
+            # Kept mail stays at the transcript's end, as nothing runs; one whose enqueue has left the tail was taken, and the
+            # turn that took it wrote the rest (Stahlwerk 2026-12-11: 560 KB after one short turn).
+            write_status(message, dict(status, unwatched="its enqueue is no longer in the transcript's tail"))
+            if "porter_called" in status:
+                log(machine, "the porter released " + message.name + ": session " + entry["sessionId"][:8] + " took it")
+            continue
+        if since is None or (since and transcript_age(since) < HOLD_SECONDS):
+            continue
+        if since == "":
+            write_status(message, dict(status, taken=now_iso()))
+            if "porter_called" in status:
+                log(machine, "the porter released " + message.name + ": session " + entry["sessionId"][:8] + " took it")
+            continue
+        target, porter = find_desktop(desktop, entry["sessionId"]), porter_of(desktop)
+        if target is not None and porter is not None and porter["sessionId"] != target["sessionId"] and "porter_called" not in status:
+            call = call_porter(machine, porter, target, message, since)
+            write_status(message, dict(status, held_since=since, porter_called=now_iso(), porter_call=call))
+            log(machine, "session " + entry["sessionId"][:8] + " keeps " + message.name + " unread since " + since
+                + "; asked the porter " + porter["sessionId"][:14] + " to release it (" + call + ")")
+            continue
+        if "porter_called" in status and age(status["porter_called"]) < 60 * float(config["open_minutes"]):
+            continue
+        title = target["title"] if target is not None and "title" in target else entry["sessionId"]
+        why = ("the porter did not release it within " + str(config["open_minutes"]) + " minutes" if "porter_called" in status
+               else "no porter runs on " + machine + " (start one once: a new session in " + display(PORTER_FOLDER)
+               + ", in Auto mode)" if porter is None else "the porter cannot release its own session")
+        write_status(message, dict(status, held_since=since, hold_told=now_iso(), hold_reason=why))
+        desk = message.parent.parent.name
+        log(machine, "session " + entry["sessionId"][:8] + " keeps " + message.name + " unread; the user is told: " + why)
+        notify(machine, "Claude mail held on " + desk, "The app keeps it unread in the session '" + title + "' until someone"
+               " writes there: write anything in that session to release it. " + why[:1].upper() + why[1:] + ".")
+        header, _ = read_message(message)
+        notice_to_sender(machine, desk, message, header, "reached the session '" + title + "', but the desktop app keeps it"
+                         " there unread until someone writes in that session (" + why + ")",
+                         "The user is notified. If it cannot wait, send it to a session that runs there with --for-session.")
 
 
 def to_user(machine: str, desk: str, message: Path, header: dict, status: dict, why: str) -> None:
@@ -2350,6 +2459,7 @@ def dispatch_loop(machine: str, version: str) -> None:
         for folder in desk_folders(machine):
             for message in waiting_in(folder):
                 deliver_isolated(machine, folder.name, message, running, desktop, version, config, limit, ag)
+        release_holds(machine, running, desktop, config)
         new_code = code_version() != version
         if new_code and code_compiles():
             log(machine, "mail.py changed; dispatcher restarting onto the new code")
