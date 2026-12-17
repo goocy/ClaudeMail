@@ -1583,7 +1583,10 @@ def open_new_session(folder: str, session: str, title: str) -> str:
     if not Path(folder).is_dir():
         return "the desk's folder " + folder + " does not exist on this machine"
     try:
-        run = subprocess.run([str(cli), "-p", "--session-id", session, "/rename " + title], cwd=folder, stdin=subprocess.DEVNULL,
+        # The mode is given so the app knows the session's permission mode: without one it holds every message from another
+        # session for an approval it cannot show ("this session's permission mode is unknown", Stahlwerk 2026-12-17).
+        run = subprocess.run([str(cli), "-p", "--session-id", session, "--permission-mode", "auto", "/rename " + title],
+                             cwd=folder, stdin=subprocess.DEVNULL,
                              capture_output=True, encoding="utf-8", errors="replace", timeout=60,
                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except subprocess.TimeoutExpired:
@@ -2050,6 +2053,24 @@ def held_since(path: Path, ident: str):
     return records[marks[-1]]["timestamp"]
 
 
+def queued_in(records: list, ident: str) -> bool:
+    """Whether Claude Code queued a message naming `ident` in these transcript records, at any point in the tail."""
+    return any(r["type"] == "queue-operation" and r["operation"] == "enqueue" and isinstance(r.get("content"), str)
+               and ident in r["content"] for r in records)
+
+
+def took_turn_since(records: list, stamp: str) -> bool:
+    """Whether a user or assistant record in these transcript records is later than `stamp` (a local time with its offset,
+    as the dispatcher writes it). Transcript timestamps are UTC with a 'Z', as transcript_age asserts."""
+    moment = datetime.datetime.fromisoformat(stamp)
+    for r in records:
+        if r["type"] in ("user", "assistant"):
+            assert r["timestamp"].endswith("Z"), "a transcript timestamp not in UTC: " + r["timestamp"]
+            if datetime.datetime.fromisoformat(r["timestamp"][:-1] + "+00:00") > moment:
+                return True
+    return False
+
+
 def transcript_age(value: str) -> float:
     """Seconds since a transcript's timestamp, which is UTC with a 'Z' (fromisoformat reads that only from Python 3.11)."""
     assert value.endswith("Z"), "a transcript timestamp not in UTC: " + value
@@ -2095,6 +2116,21 @@ def release_holds(machine: str, running: dict, desktop: dict, config: dict) -> N
         transcript = transcript_of(entry["sessionId"])
         since = held_since(transcript, message_id(message)) if transcript is not None and entry["status"] == "idle" else None
         if since is None and transcript is not None and entry["status"] == "idle" and age(status["delivered_at"]) > 2 * HOLD_SECONDS:
+            records = tail_records(transcript)
+            if not took_turn_since(records, status["delivered_at"]) and not queued_in(records, message_id(message)):
+                # The app never queued the mail in the session's inbox, and the session ran no turn: nothing is kept for the
+                # porter to release, so the user and the sender are told at once (Stahlwerk 2026-12-17, "File move check":
+                # the mail was posted, the session never enqueued it, and it was then marked unwatched without a word).
+                why = "the app never put it in the session's inbox, so the session has no record of it"
+                desk = message.parent.parent.name
+                write_status(message, dict(status, hold_told=now_iso(), hold_reason=why))
+                log(machine, "session " + entry["sessionId"][:8] + " never queued " + message.name + "; the user is told: " + why)
+                notify(machine, "Claude mail lost on " + desk, "The session '" + entry["sessionId"][:8] + "' never received "
+                       "the mail. Write to that session to check it, then send the mail again.")
+                header, _ = read_message(message)
+                notice_to_sender(machine, desk, message, header, "reached the desktop app, but the session never received it (" + why
+                                 + ")", "Send it again with --for-session to a session that runs there, or with --new.")
+                continue
             # Kept mail stays at the transcript's end, as nothing runs; one whose enqueue has left the tail was taken, and the
             # turn that took it wrote the rest (Stahlwerk 2026-12-11: 560 KB after one short turn).
             write_status(message, dict(status, unwatched="its enqueue is no longer in the transcript's tail"))

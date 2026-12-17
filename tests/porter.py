@@ -147,6 +147,15 @@ try:
     mail.release_holds("Testbox", running, desktop, config)
     expect("mail whose enqueue left the tail is no longer watched", "unwatched" in mail.read_status(message), True)
 
+    message = delivered("261217-1-Test-gggg", 120)
+    write_transcript("job", [{"type": "user", "timestamp": stamp(400)}])     # the rename, from before the delivery
+    told_before = len(notified)
+    mail.release_holds("Testbox", running, desktop, config)
+    status = mail.read_status(message)
+    expect("mail the app never queued is not marked unwatched", "unwatched" in status, False)
+    expect("and the user is told that it was never queued", "never put it" in status.get("hold_reason", ""), True)
+    expect("the user is notified once for it", len(notified) == told_before + 1, True)
+
     message = delivered("261211-1-Test-ffff", 120)
     write_transcript("job", RENAME + [enqueue(MAIL.replace("aaaa", "ffff"), 120)])
     mail.release_holds("Testbox", {"job": {"sessionId": "job", "status": "busy"}}, desktop, config)
