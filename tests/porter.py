@@ -21,8 +21,9 @@ spec.loader.exec_module(mail)
 scratch = Path(tempfile.mkdtemp(prefix="claudemail-porter-"))
 mail.MAILBOX_ROOT = scratch / "mail"
 mail.LOG_DIR = scratch / "logs"
-notified, told = [], []
-mail.notify = lambda machine, title, body: notified.append(title)
+mail.NOTICES_FILE = scratch / "notices.json"
+notified, told, bodies = [], [], []
+mail.notify = lambda machine, title, body: (notified.append(title), bodies.append(body))
 mail.notice_to_sender = lambda machine, desk, message, header, what, advice: told.append(what)
 transcripts = {}
 mail.transcript_of = lambda session: transcripts.get(session)
@@ -85,14 +86,16 @@ try:
                "local_p3": {"sessionId": "local_p3", "cwd": str(porter_dir), "lastActivityAt": 4000, "isArchived": False},
                "local_job": {"sessionId": "local_job", "cliSessionId": "job", "cwd": str(other_dir), "title": "Job", "lastActivityAt": 2000,
                              "isArchived": False}}
-    expect("the porter is the newest unarchived one with a conversation", mail.porter_of(desktop)["sessionId"], "local_p1")
-    expect("no porter on a machine without one", mail.porter_of({"local_job": desktop["local_job"]}), None)
+    running = {"job": {"sessionId": "job", "status": "idle"}, "local_p1": {"sessionId": "p1", "status": "idle"},
+               "local_p3": {"sessionId": "p3", "status": "idle"}}
+    expect("the porter is the newest unarchived one with a conversation", mail.porter_of(desktop, running)["sessionId"], "local_p1")
+    expect("no porter on a machine without one", mail.porter_of({"local_job": desktop["local_job"]}, running), None)
+    expect("a porter without a process is no porter", mail.porter_of(desktop, {"job": running["job"]}), None)
 
     # release_holds
     read = mail.desk_dir("Testbox", "LifeCoordinator") / mail.READ
     read.mkdir(parents=True)
-    config = {"open_minutes": 3}
-    running = {"job": {"sessionId": "job", "status": "idle"}}
+    config = {"open_minutes": 3, "porter_wait_minutes": 45}
 
     def delivered(name: str, seconds_ago: float, **extra) -> Path:
         message = read / (name + ".md")
@@ -138,9 +141,47 @@ try:
 
     message = delivered("261211-1-Test-dddd", 60)
     write_transcript("job", RENAME + [enqueue(MAIL.replace("aaaa", "dddd"), 60)])
+    told_before = len(notified)
     mail.release_holds("Testbox", running, {"local_job": desktop["local_job"]}, config)
     status = mail.read_status(message)
-    expect("without a porter the user is told at once", "hold_told" in status and "no porter" in status["hold_reason"], True)
+    expect("without a live porter it is left for the porter routine", "porter_due" in status and "hold_told" not in status, True)
+    expect("and nobody is told yet", len(notified), told_before)
+    expect("porter_work lists it for release", mail.porter_work("Testbox", running, {"local_job": desktop["local_job"]}),
+           [("release", "local_job", "Job")])
+    mail.write_status(message, dict(status, porter_due=(datetime.datetime.now().astimezone()
+                                                        - datetime.timedelta(minutes=50)).isoformat(timespec="seconds")))
+    mail.release_holds("Testbox", running, {"local_job": desktop["local_job"]}, config)
+    status = mail.read_status(message)
+    expect("the user is told when the routine did not release it in time", "hold_told" in status
+           and "porter routine did not release" in status["hold_reason"], True)
+    expect("porter_work no longer lists it", mail.porter_work("Testbox", running, {"local_job": desktop["local_job"]}), [])
+
+    # porter_work: a session opened for mail that has no process is listed to start, once
+    desk = mail.desk_dir("Testbox", "Home")
+    desk.mkdir(parents=True)
+    for name in ("261219-1-Test-hhhh", "261219-1-Test-iiii"):
+        waiting = desk / (name + ".md")
+        waiting.write_text(mail.format_message({"from": "Mistral:Home", "subject": "Job", "sent": mail.now_iso(), "id": name},
+                                               "Do it."), encoding="utf-8")
+        mail.write_status(waiting, {"state": "opening", "session": "new1", "opened": mail.now_iso()})
+    new_desktop = dict(desktop, local_new1={"sessionId": "local_new1", "cliSessionId": "new1", "cwd": str(other_dir),
+                                            "title": "New job", "lastActivityAt": 5000, "isArchived": False})
+    expect("a new session without a process is listed to start, once", mail.porter_work("Testbox", running, new_desktop),
+           [("start", "local_new1", "New job")])
+    expect("not once it has a process", mail.porter_work("Testbox", dict(running, new1={"sessionId": "new1"}), new_desktop), [])
+    expect("not before the app has its record", mail.porter_work("Testbox", running, desktop), [])
+
+    # porter_work: a routine a program asked for (LifeCoordinator's src/jobs.py)
+    mail.RUN_REQUESTS = scratch / "run-requests"
+    mail.RUN_REQUESTS.mkdir()
+    (mail.RUN_REQUESTS / "lc-daily-reader").touch()
+    expect("a run request is listed to run", mail.porter_work("Testbox", running, desktop), [("run", "lc-daily-reader", "")])
+    (mail.RUN_REQUESTS / "Bad name;x").touch()
+    try:
+        mail.porter_work("Testbox", running, desktop)
+        expect("a request that is no routine id stops it", "no error", "AssertionError")
+    except AssertionError:
+        expect("a request that is no routine id stops it", "AssertionError", "AssertionError")
 
     message = delivered("261211-1-Test-eeee", 120)
     write_transcript("job", RENAME + [{"type": "assistant", "timestamp": stamp(5)}])
@@ -160,6 +201,22 @@ try:
     write_transcript("job", RENAME + [enqueue(MAIL.replace("aaaa", "ffff"), 120)])
     mail.release_holds("Testbox", {"job": {"sessionId": "job", "status": "busy"}}, desktop, config)
     expect("a busy session is left alone", set(mail.read_status(message)) & {"porter_called", "hold_told", "unwatched"}, set())
+
+    # notify_cause: one notification per desk and cause every notice_quiet_hours (D-261219-1)
+    before = len(notified)
+    mail.notify_cause("Testbox", "LifeCoordinator", "the app did not start the session (1 of its sessions)", "first", "body")
+    mail.notify_cause("Testbox", "LifeCoordinator", "the app did not start the session (5 of its sessions)", "second", "body")
+    expect("the same cause on the same desk notifies once", notified[before:], ["first"])
+    mail.notify_cause("Testbox", "Home", "the app did not start the session (1 of its sessions)", "other desk", "body")
+    mail.notify_cause("Testbox", "LifeCoordinator", "its delivery did not end within 150 s", "other cause", "body")
+    expect("another desk or cause notifies on its own", notified[before + 1:], ["other desk", "other cause"])
+    seen = mail.read_json(mail.NOTICES_FILE)
+    key = "LifeCoordinator|the app did not start the session"
+    seen[key]["at"] = (datetime.datetime.now().astimezone() - datetime.timedelta(hours=7)).isoformat(timespec="seconds")
+    mail.write_json(mail.NOTICES_FILE, seen)
+    mail.notify_cause("Testbox", "LifeCoordinator", "the app did not start the session (2 of its sessions)", "after the quiet", "body")
+    expect("after notice_quiet_hours it notifies again", notified[-1], "after the quiet")
+    expect("and counts the ones it kept quiet", "1 more like this" in bodies[-1], True)
 finally:
     shutil.rmtree(scratch)
 

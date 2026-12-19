@@ -2077,13 +2077,56 @@ def transcript_age(value: str) -> float:
     return age(value[:-1] + "+00:00")
 
 
-def porter_of(desktop: dict):
-    """This machine's porter: the newest session of the app on the Porter desk that is not archived and has a
-    conversation, or None. The user starts it once in the app, in PORTER_FOLDER, so the app has seen it answer and never
-    holds its mail; its CLAUDE.md gives it the one job of release_holds."""
+def porter_of(desktop: dict, running: dict):
+    """This machine's live porter: the newest session of the app on the Porter desk that is not archived, has a
+    conversation and has a process, or None. A porter session started in PORTER_FOLDER takes a call at once; since app
+    19.39161 the app starts no closed session for mail (D-261219-1), so a porter without a process is no porter, and the
+    porter routine (porter_work) does its work instead."""
     found = [r for r in desktop.values() if "cliSessionId" in r and not ("isArchived" in r and r["isArchived"])
-             and store_desk(r["cwd"]).casefold() == PORTER_DESK.casefold()]
+             and store_desk(r["cwd"]).casefold() == PORTER_DESK.casefold() and r["sessionId"] in running]
     return max(found, key=lambda r: r["lastActivityAt"]) if found else None
+
+
+def porter_work(machine: str, running: dict, desktop: dict) -> list:
+    """What the porter routine does on this machine (D-261219-1): [(verb, local id, title)], 'start' for a session
+    opened for mail that has no process (since app 19.39161 the app starts none it imported with claude://resume; the
+    app's send_message starts it, in its saved mode, and lifts the first-message hold), 'release' for one that keeps
+    delivered mail unread and has no live porter to call (release_holds marked it porter_due). One line per session."""
+    work = {}
+    for folder in desk_folders(machine):
+        for message in waiting_in(folder):
+            status = read_status(message)
+            if status.get("state") not in ("opening", WAITING_FOR_USER) or not (status.get("host") or status.get("session")):
+                continue
+            record = find_desktop(desktop, status.get("host") or status["session"])
+            if (record is not None and "cliSessionId" in record and record["sessionId"] not in running
+                    and record["cliSessionId"] not in running):
+                work.setdefault(record["sessionId"], ("start", record["sessionId"], record.get("title", "")))
+        for record_path in (folder / READ).glob("*" + STATUS_SUFFIX):
+            if time.time() - record_path.stat().st_mtime > 60 * HOLD_WATCH_MINUTES:
+                continue
+            status = read_json(record_path)
+            if ("porter_due" not in status or set(status) & {"taken", "unwatched", "hold_told"}
+                    or status["delivered_to"] not in running):
+                continue
+            record = find_desktop(desktop, running[status["delivered_to"]]["sessionId"])
+            if record is not None:
+                work.setdefault(record["sessionId"], ("release", record["sessionId"], record.get("title", "")))
+    # A program on this machine asks for one of the app's routines to run by leaving an empty file named after the
+    # routine's id here, and removes it once the routine has taken its work (LifeCoordinator's src/jobs.py, D-261219-1).
+    if RUN_REQUESTS.is_dir():
+        for request in sorted(RUN_REQUESTS.iterdir()):
+            assert request.name.replace("-", "").isalnum() and request.name.islower(), "not a routine id: " + str(request)
+            work.setdefault(request.name, ("run", request.name, ""))
+    return list(work.values())
+
+
+def cmd_porter_work(args, config: dict) -> None:
+    """One line per piece of work for the porter routine: '<start|release> <local id> <title>' or 'run <routine id>';
+    nothing when there is none."""
+    machine = this_machine(config)
+    for verb, session, title in porter_work(machine, running_sessions(), desktop_sessions()):
+        print(verb + " " + session + " " + title)
 
 
 def call_porter(machine: str, porter: dict, target: dict, message: Path, since: str) -> str:
@@ -2125,7 +2168,7 @@ def release_holds(machine: str, running: dict, desktop: dict, config: dict) -> N
                 desk = message.parent.parent.name
                 write_status(message, dict(status, hold_told=now_iso(), hold_reason=why))
                 log(machine, "session " + entry["sessionId"][:8] + " never queued " + message.name + "; the user is told: " + why)
-                notify(machine, "Claude mail lost on " + desk, "The session '" + entry["sessionId"][:8] + "' never received "
+                notify_cause(machine, desk, why, "Claude mail lost on " + desk, "The session '" + entry["sessionId"][:8] + "' never received "
                        "the mail. Write to that session to check it, then send the mail again.")
                 header, _ = read_message(message)
                 notice_to_sender(machine, desk, message, header, "reached the desktop app, but the session never received it (" + why
@@ -2144,8 +2187,9 @@ def release_holds(machine: str, running: dict, desktop: dict, config: dict) -> N
             if "porter_called" in status:
                 log(machine, "the porter released " + message.name + ": session " + entry["sessionId"][:8] + " took it")
             continue
-        target, porter = find_desktop(desktop, entry["sessionId"]), porter_of(desktop)
-        if target is not None and porter is not None and porter["sessionId"] != target["sessionId"] and "porter_called" not in status:
+        target, porter = find_desktop(desktop, entry["sessionId"]), porter_of(desktop, running)
+        if (target is not None and porter is not None and porter["sessionId"] != target["sessionId"]
+                and "porter_called" not in status and "porter_due" not in status):
             call = call_porter(machine, porter, target, message, since)
             write_status(message, dict(status, held_since=since, porter_called=now_iso(), porter_call=call))
             log(machine, "session " + entry["sessionId"][:8] + " keeps " + message.name + " unread since " + since
@@ -2153,14 +2197,23 @@ def release_holds(machine: str, running: dict, desktop: dict, config: dict) -> N
             continue
         if "porter_called" in status and age(status["porter_called"]) < 60 * float(config["open_minutes"]):
             continue
+        if target is not None and "porter_called" not in status and "porter_due" not in status:
+            # No live porter: the porter routine releases it on its next run (porter_work, D-261219-1).
+            write_status(message, dict(status, held_since=since, porter_due=now_iso()))
+            log(machine, "session " + entry["sessionId"][:8] + " keeps " + message.name + " unread since " + since
+                + "; no live porter, so the porter routine releases it")
+            continue
+        if "porter_due" in status and age(status["porter_due"]) < 60 * float(config["porter_wait_minutes"]):
+            continue
         title = target["title"] if target is not None and "title" in target else entry["sessionId"]
         why = ("the porter did not release it within " + str(config["open_minutes"]) + " minutes" if "porter_called" in status
-               else "no porter runs on " + machine + " (start one once: a new session in " + display(PORTER_FOLDER)
-               + ", in Auto mode)" if porter is None else "the porter cannot release its own session")
+               else "the porter routine did not release it within " + str(config["porter_wait_minutes"]) + " minutes (is the"
+               " routine claudemail-porter set up on " + machine + "?)" if "porter_due" in status
+               else "the porter cannot release its own session")
         write_status(message, dict(status, held_since=since, hold_told=now_iso(), hold_reason=why))
         desk = message.parent.parent.name
         log(machine, "session " + entry["sessionId"][:8] + " keeps " + message.name + " unread; the user is told: " + why)
-        notify(machine, "Claude mail held on " + desk, "The app keeps it unread in the session '" + title + "' until someone"
+        notify_cause(machine, desk, why, "Claude mail held on " + desk, "The app keeps it unread in the session '" + title + "' until someone"
                " writes there: write anything in that session to release it. " + why[:1].upper() + why[1:] + ".")
         header, _ = read_message(message)
         notice_to_sender(machine, desk, message, header, "reached the session '" + title + "', but the desktop app keeps it"
@@ -2175,7 +2228,7 @@ def to_user(machine: str, desk: str, message: Path, header: dict, status: dict, 
                                notified=status.get("notified") or now_iso()))
     log(machine, message.name + " on " + desk + " waits for the user: " + why)
     if first:
-        notify(machine, "Claude mail waits on " + desk, "From " + header["from"] + ": " + header.get("subject", "")
+        notify_cause(machine, desk, why, "Claude mail waits on " + desk, "From " + header["from"] + ": " + header.get("subject", "")
                + "\n" + why + ". `mail.py inbox` lists it; unless delivered, it expires " + status["expires"] + ".")
         notice_to_sender(machine, desk, message, header, "waits for the user on " + machine + ": " + why,
                          "Try to get it delivered another way first: send it again with --for-session to a session that"
@@ -2222,6 +2275,29 @@ $app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell
 """
 
 MAC_NOTIFY = ["on run argv", "display notification (item 2 of argv) with title (item 1 of argv)", "end run"]
+
+
+NOTICES_FILE = LOCAL_DIR / "notices.json"
+RUN_REQUESTS = LOCAL_DIR / "run-requests"                           # routines a program asks the porter routine to run
+
+
+def notify_cause(machine: str, desk: str, why: str, title: str, body: str) -> None:
+    """One notification per desk and cause every notice_quiet_hours; the others are only logged, and the next one that
+    goes out counts them. A cause is the reason up to its first bracket. On Moosfels from 2026-12-18 12:20 to 12-19 05:20
+    the app started no session ClaudeMail opened, the routine gate mailed each open job again every hour, and the user got
+    40 notifications about that one cause (D-261219-1)."""
+    key = desk + "|" + why.partition(" (")[0]
+    seen = read_json(NOTICES_FILE) if NOTICES_FILE.is_file() else {}
+    last = seen.get(key)
+    if last and age(last["at"]) < 3600 * float(load_config()["notice_quiet_hours"]):
+        seen[key] = dict(last, quiet=last["quiet"] + 1)
+        write_json(NOTICES_FILE, seen)
+        return log(machine, "not notified again (same cause on " + desk + " since " + last["at"] + "): " + title)
+    if last and last["quiet"]:
+        body += " (" + str(last["quiet"]) + " more like this since " + short_time(last["at"]) + ", not notified.)"
+    seen[key] = {"at": now_iso(), "quiet": 0}
+    write_json(NOTICES_FILE, seen)
+    notify(machine, title, body)
 
 
 def notify(machine: str, title: str, body: str) -> None:
@@ -2664,12 +2740,13 @@ def main() -> None:
     p.add_argument("folders", nargs="+")
     p = sub.add_parser("whoami")
     p.add_argument("--desk", action="store_true", help="print only Machine:Desk, for scripts")
+    sub.add_parser("porter-work", help="for the porter routine: the sessions on this machine to start or release")
     for name in ["hook", "wait", "watch", "dispatch", "deliver-one", "kick", "install-hook", "uninstall-hook"]:
         sub.add_parser(name)
     args = parser.parse_args()
     config = load_config()
     commands = {"send": cmd_send, "sessions": cmd_sessions, "status": cmd_status, "inbox": cmd_inbox,
-                "desk-of": cmd_desk_of, "whoami": cmd_whoami, "hook": cmd_hook, "dispatch": cmd_dispatch,
+                "desk-of": cmd_desk_of, "whoami": cmd_whoami, "porter-work": cmd_porter_work, "hook": cmd_hook, "dispatch": cmd_dispatch,
                 "watch": cmd_watch, "kick": cmd_kick, "deliver-one": cmd_deliver_one,
                 # The Stop hook of versions 2 and 3, still registered until install-hook runs again on a machine.
                 "wait": lambda a, c: None,

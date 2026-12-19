@@ -23,7 +23,7 @@ if sys.argv[1] != "child":                                 # the parent: build t
     shutil.copy(tested.parent / "signed_mail.py", svc / "signed_mail.py")
     shutil.copy(tested.parent / "config" / "defaults.json", svc / "config" / "defaults.json")
     run = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "child", str(svc)],
-                         env=dict(os.environ, HOME=str(home), CLAUDE_MAILBOX_MACHINE="Pektolith"),
+                         env=dict(os.environ, HOME=str(home), USERPROFILE=str(home), CLAUDE_MAILBOX_MACHINE="Pektolith"),
                          capture_output=True, text=True, timeout=120)
     sys.stdout.write(run.stdout)
     sys.stderr.write(run.stderr)
